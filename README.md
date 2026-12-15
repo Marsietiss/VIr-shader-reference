@@ -29,26 +29,30 @@ the whole case count as "differs", and the inputs are chosen to be nasty.
 | `cases/basic`: first sweep of arithmetic, buffers, images | 276 | 0 | 0 | 276 |
 | `cases/img`: filtering, blends, sample places, channel selects | 165 | 0 | 0 | 165 |
 | `cases/cmp`: `image_sample_c_lz` | 74 | 0 | 0 | 74 |
-| `cases/cube`: cube images, faces, edges and corners | 23 | 7 | 0 | 30 |
+| `cases/cube`: cube images, faces, edges and corners | 30 | 0 | 0 | 30 |
 | `cases/atomics`: image atomics within one wave | 40 | 0 | 0 | 40 |
 | `cases/nan`: NaN and denormal point samples of small floats | 14 | 0 | 0 | 14 |
 | `ops` (release download): every vector operation, with modifiers | 1056 | 0 | 0 | 1056 |
-| `memory` (release download): buffers, atomics, group memory | 1456 | 0 | 0 | 1456 |
+| `memory` (release download): buffers, atomics, group memory | 1489 | 0 | 0 | 1489 |
+| `rays` (release download): ray-box and ray-triangle tests, 32 and 64 bit | 130 | 0 | 0 | 130 |
+| `scalar` (release download): scalar operations and mode registers | 334 | 0 | 0 | 334 |
+| `ops-more` (release download): more vector operations, wave64, interpolation | 1487 | 0 | 0 | 1487 |
+| `images-more` (release download): every sample and gather form, stores, sizes, odd coordinates | 826 | 0 | 0 | 826 |
 
-Known gaps, all being worked on:
+The release download is `more-cases-0.2.0.tar.gz` (release v0.2.0); unpack it next to `cases`.
+As a control, 16 cases with a planted wrong value are all reported as different.
 
-- **Cube images**: the filtered corners of R16F and R8 cube images (the 7 cases that differ) have a
-  closest fit, not the chip's exact rule yet.
-- **3-D image filters**: the slices are joined with a closest fit (220,729 of 221,880 chip values).
-- **Not there yet**: ray instructions, tiled, mipped and compressed images.
+Still open, being worked on:
+
+- **Images with several mip levels, tiled or compressed**: the model refuses them by name.
+- **`image_get_lod`**: no chip case yet.
 
 What the chip does and the model now does too: the sample place snapped to 1/256 of a texel (ties
-to even), point samples at a texel's edge, missing channels read as channel k mod n, the exact
-rounding of unorm, half and float blends (with NaN, infinity and denormal rules),
-`image_sample_c_lz`, cube faces, edges and the corner texel, image atomics within a wave, NaN and
-denormal point samples, and `v_rcp`, `v_rsq`, `v_sqrt`, `v_exp`, `v_log`, `v_sin`, `v_cos` in 16, 32
-and 64 bits plus `v_trig_preop_f64`, bit for bit: one formula and a table row per input segment
-(`src/reference/table.rs`).
+to even), every filter of 1-D to 3-D and cube images (by the chip's passes), compare samples,
+gathers, stores, image atomics within a wave, NaN and denormal point samples, ray-box and
+ray-triangle tests, scalar operations and mode registers, interpolation, and `v_rcp`, `v_rsq`,
+`v_sqrt`, `v_exp`, `v_log`, `v_sin`, `v_cos` in 16, 32 and 64 bits plus `v_trig_preop_f64`, bit
+for bit: one formula and a table row per input segment (`src/reference/table.rs`).
 
 The chip here is a close relative of other RDNA 2 parts, not each of them. A match is strong
 evidence for them, not proof.

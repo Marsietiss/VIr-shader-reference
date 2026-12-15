@@ -19,7 +19,7 @@
 //! | rcp, rsq, sqrt f64 | the same rows | 1,300,000 at random, every exponent, denormals, next to powers of two | 0 |
 //! | exp f32 | 32 | every input from 2^-37 to 2^10, both signs | 0 |
 //! | log f32 | 33, and 5 around 1 | every positive input | 0 |
-//! | sin, cos f32 | 16 and 16, shared | 12,600,000 at random, every exponent, both signs | 0 |
+//! | sin, cos f32 | 16 and 16, shared | every positive input; 6,300,000 negative ones | 0 |
 //! | sin, cos f16 | the same rows | every input | 0 |
 //!
 //! (rcp, rsq, sqrt, exp and log of halves are the true value rounded once: every input, 0 differ.)

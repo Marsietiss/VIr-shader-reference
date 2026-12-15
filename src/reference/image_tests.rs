@@ -1,7 +1,7 @@
 //! Image instructions and node tests of the reference, on cases worked out by hand. Each family has
 //! one planted fault: an input changed as a wrong rule would, which must give another answer.
 
-use super::bvh::{other_order, slot_order};
+use super::bvh::other_order;
 use super::{Dispatch, Memory, Order, Run, run};
 
 const END: u32 = 0xBF81_0000;
@@ -205,13 +205,14 @@ fn sized(dmask: u32, level: u32) -> (Vec<u32>, Run) {
 
 #[test]
 fn an_images_size_comes_in_whole_texels_by_the_mask() {
-    let known = |r: &Run| !r.open.contains("the size of a level an image does not have");
     let (both, r) = sized(0b0011, 0);
     assert_eq!(both, [12, 5]);
-    assert!(known(&r));
-    // (height and levels: the mask's components in order)
+    assert!(r.open.is_empty());
+    // (height and levels: the mask's components in order; no depth, and nothing of a level that is not there,
+    // but one level still: gfx1036, builds\igpu-oracle\imgop2.py)
     assert_eq!(sized(0b1010, 0).0, [5, 1]);
-    assert!(!known(&sized(0b0011, 1).1));
+    assert_eq!(sized(0b1100, 0).0, [0, 1]);
+    assert_eq!(sized(0b1001, 1).0, [0, 1]);
 }
 
 #[test]
@@ -290,14 +291,18 @@ fn a_triangle_gives_its_distance_side_and_weights() {
     // The planted fault: the weights' corners changed over.
     assert_eq!(quotients(p, 2 | 1 << 2, ray).0, [2.0, 0.125, 0.375]);
     // Beside it; and from its own plane (distance 0, which the program's compare decides on).
-    assert_eq!(tested(false, 0, [100., 0., 0., 0., 2., 0., 1.], &leaf(p, 9), 1 << 31).0, [0x7F80_0000, 0x3F80_0000, 0, 0]);
+    assert_eq!(quotients(p, 9, [100., 0., 0., 0., 2., 0., 1.]).0[0], f32::INFINITY);
     let (q, front, run) = quotients(p, 9, [100., 0.25, 0., 2., 0.125, 0., 1.]);
-    assert!(front && q[0] == 0.0);
-    assert!(!run.open.contains("what a triangle behind the ray's origin returns"));
-    // Behind the origin: marked. Through an edge: marked.
-    assert!(quotients(p, 9, [100., 0.25, 0., 3., 0.125, 0., 1.]).2.open.contains("what a triangle behind the ray's origin returns"));
-    let edge = quotients(p, 9, [100., 0., 0., 0., 0., -0.5, 1.]).2;
-    assert!(edge.open.contains("a ray within a rounding of a triangle's edge"));
+    assert!(front && q[0] == 0.0 && run.open.is_empty());
+    // Behind the origin: a miss that keeps its denominator and weights (the chip).
+    let (q, front, _) = quotients(p, 9, [100., 0.25, 0., 3., 0.125, 0., 1.]);
+    assert!(front && q[0] == f32::INFINITY && q[1] > 0.0);
+    // No ray: the plain miss.
+    assert_eq!(tested(false, 0, [100., f32::NAN, 0., 0., 2., 0., 1.], &leaf(p, 9), 1 << 31).0, [0x7F80_0000, 0x3F80_0000, 0, 0]);
+    // Through the edge two triangles share, named against each other: one of the two has it.
+    let half = |q: [[f32; 3]; 3]| quotients(q, 9, [100., 0., 0., 0., 0., 0., 1.]).0[0].is_finite();
+    let (a, b, c, d) = ([-1., -1., 2.], [1., 1., 2.], [-1., 1., 2.], [1., -1., 2.]);
+    assert!(half([a, b, c]) != half([b, a, d]));
 }
 
 /// A box node (32-bit floats): children by pointer and box.
@@ -329,32 +334,22 @@ fn boxes_come_nearest_first_and_within_the_extent() {
     let gap = node(&[(0x20, [3., 3., 1., 4., 4., 2.]), (0x50, at(5.)), (0x18, [3., 3., 1., 4., 4., 2.]), (0x10, at(1.))]);
     assert_eq!(tested(false, 5, ray(100.), &gap, 0).0, [none, 0x50, none, 0x10]);
     assert_eq!(tested(false, 5, ray(100.), &gap, 1 << 31).0, [0x10, 0x50, none, none]);
-    // Two boxes entered at one distance: marked, and the other order on request.
+    // Two boxes entered at one distance: as the chip's exchanges leave them, and the other order on request.
     let twins = node(&[(0x50, at(5.)), (0x10, at(1.)), (0x18, at(1.))]);
-    let (first, run) = tested(false, 5, ray(100.), &twins, 1 << 31);
-    assert_eq!(first, [0x10, 0x18, 0x50, none]);
-    assert!(run.open.iter().any(|o| o.starts_with("which of two boxes")));
-    assert_eq!(other_order(|| tested(false, 5, ray(100.), &twins, 1 << 31).0), [0x18, 0x10, 0x50, none]);
+    assert_eq!(tested(false, 5, ray(100.), &twins, 1 << 31).0, [0x18, 0x10, 0x50, none]);
+    assert_eq!(other_order(|| tested(false, 5, ray(100.), &twins, 1 << 31).0), [0x10, 0x18, 0x50, none]);
     // Behind the origin: not met. Around it: met.
     let around = node(&[(0x50, at(-5.)), (0x10, [-1., -1., -1., 1., 1., 1.])]);
     assert_eq!(tested(false, 5, ray(100.), &around, 1 << 31).0, [0x10, none, none, none]);
-    // Two around it: the one entered first, the last slot, the first slot.
+    // Around it all are entered at 0, by the chip's exchanges.
     let within = |z: f32| [-1., -1., z, 1., 1., 1.];
     let both = node(&[(0x50, within(-1.)), (0x30, within(-3.)), (0x10, within(-2.))]);
-    let t = || tested(false, 5, ray(100.), &both, 1 << 31).0;
-    assert_eq!(t(), [0x30, 0x10, 0x50, none]);
-    assert_eq!(other_order(t), [0x10, 0x30, 0x50, none]);
-    assert_eq!(slot_order(t), [0x50, 0x30, 0x10, none]);
-    // Switched off (a NaN first): not met, known. Inside out, or hit without a child: not met, marked.
+    assert_eq!(tested(false, 5, ray(100.), &both, 1 << 31).0, [0x50, 0x30, 0x10, none]);
+    // Switched off (all NaN), inside out, or hit without a child: not met.
     let off = |b, child| tested(false, 5, ray(100.), &node(&[(child, b), (0x10, at(1.))]), 1 << 31);
-    let (met, run) = off([f32::NAN, -1., 0.5, 1., 1., 2.], none);
-    assert!(met == [0x10, none, none, none] && run.open.is_empty());
-    let (met, run) = off([1e30, 1e30, 1e30, -1e30, -1e30, -1e30], 0x50);
-    assert!(met == [0x10, none, none, none] && run.open.iter().any(|o| o.starts_with("a box turned inside out")));
-    let (met, run) = off(at(0.5), none);
-    assert!(met == [0x10, none, none, none] && run.open.contains("a hit box without a child"));
-    assert_eq!(other_order(|| off(at(0.5), none).0), [none, 0x10, none, none]);
-    assert_eq!(other_order(|| off([1e30, 1e30, 1e30, -1e30, -1e30, -1e30], 0x50).0), [0x50, 0x10, none, none]);
+    assert_eq!(off([f32::NAN; 6], 0x50).0, [0x10, none, none, none]);
+    assert_eq!(off([1e30, 1e30, 1e30, -1e30, -1e30, -1e30], 0x50).0, [0x10, none, none, none]);
+    assert_eq!(off(at(0.5), none).0, [0x10, none, none, none]);
 }
 
 #[test]

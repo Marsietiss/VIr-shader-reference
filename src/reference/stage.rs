@@ -70,8 +70,8 @@ fn register(op: &Operand) -> R<usize> {
     }
 }
 
-/// `v_interp_*_f32`. Each step is fused, with one rounding (measured on RDNA2 cards, published
-/// with the tools of two other emulators; the guide says "muladd").
+/// `v_interp_*_f32`. Each step is fused, with one rounding: gfx1036, 57,344 steps from a compute
+/// program (`builds\igpu-oracle\interp2.py`), and two other emulators' tools; the guide says "muladd".
 pub(super) fn interpolate(m: &mut Machine, w: &mut Wave, name: &str, dst: &Operand, src: &Operand, attr: &Operand) -> R<()> {
     let ([p0, p10, p20], _) = attribute(m, attr)?;
     let to = register(dst)?;
@@ -130,9 +130,22 @@ pub(super) fn interpolate_half(m: &mut Machine, w: &mut Wave, name: &str, v: &Va
             "v_interp_p1ll_f16" => {
                 w.v[to][lane] = finish(mode, fused(part(p10), part(p0), F32), F32, v.omod, v.clamp) as u32;
             }
+            // P0 from a register, of the same half as the attribute's
+            "v_interp_p1lv_f16" => {
+                let x = w.vreg(register(v.src.get(2).ok_or("a source")?)?)[lane];
+                let x = if v.abs >> 2 & 1 == 1 { x & 0x7fff_7fff } else { x };
+                let sum = part(if v.neg >> 2 & 1 == 1 { x ^ 0x8000_8000 } else { x });
+                w.v[to][lane] = finish(mode, fused(part(p10), sum, F32), F32, v.omod, v.clamp) as u32;
+            }
             "v_interp_p2_f16" => {
                 let sum = single(read(w, 2, lane)?);
-                let h = finish(mode, fused(part(p20), sum, F16), F16, v.omod, v.clamp) as u32;
+                // the attribute is a single by the time it is multiplied, so its NaN is made quiet
+                // on the way back to a half (chip, gfx1036)
+                let p = match part(p20) {
+                    Num::Nan(n) => Num::Nan(super::num::Payload { p: F32.p, ..n }),
+                    p => p,
+                };
+                let h = finish(mode, fused(p, sum, F16), F16, v.omod, v.clamp) as u32;
                 let old = w.vreg(to)[lane];
                 w.v[to][lane] = if v.opsel >> 3 & 1 == 1 { old & 0xffff | h << 16 } else { old & 0xffff_0000 | h };
             }

@@ -5,10 +5,12 @@
 //! Case file, one item a line: `name`, `wave64 0|1`, `vgprs n`, `threads x y z`, `ids n`,
 //! `float_mode n`, `code <hex>`, `group <sgpr hex words>` (one line a group, run in order on the
 //! same memory), `mem <addr hex> <hex bytes>`, `out <addr hex> <hex bytes the chip left>`,
+//! `param <12 hex words>` (an attribute a line: P0, P10 and P20, four channels each; the chip's program
+//! puts the same words into group memory, where its interpolation reads them),
 //! `lds_bytes n` (group memory, 0 at the start), `lane_bytes n` (bytes of an output that belong to
 //! one lane, for the report; 0 = none).
 
-use crate::reference::{Dispatch, Memory, Order, run};
+use crate::reference::{Dispatch, Memory, Order, Param, Start, run_from};
 use std::path::Path;
 
 #[derive(Default)]
@@ -25,6 +27,7 @@ pub struct Case {
     out: Vec<(u64, Vec<u8>)>,
     pub lane_bytes: usize,
     lds_bytes: u32,
+    params: Vec<Param>,
 }
 
 fn hex(s: &str) -> Vec<u8> {
@@ -52,6 +55,10 @@ pub fn parse(text: &str) -> Case {
             "out" => c.out.push((addr(0), hex(rest[1]))),
             "lane_bytes" => c.lane_bytes = num(0) as usize,
             "lds_bytes" => c.lds_bytes = num(0) as u32,
+            "param" => {
+                let x: Vec<u32> = rest.iter().map(|x| u32::from_str_radix(x, 16).expect("a vertex value")).collect();
+                c.params.push([0, 4, 8].map(|k| [x[k], x[k + 1], x[k + 2], x[k + 3]]));
+            }
             other => panic!("unknown case line {other}"),
         }
     }
@@ -82,7 +89,7 @@ pub fn check(c: &Case) -> Result<Verdict, String> {
             order: Order::Forward,
             limit: 1 << 24,
         };
-        let r = run(&c.code, &d, &mut mem)?;
+        let r = run_from(&c.code, &d, &Start { params: c.params.clone(), ..Start::default() }, &mut mem)?;
         open.extend(r.open);
     }
     let mut v = Verdict { bytes: 0, diffs: Vec::new(), open: open.into_iter().collect() };

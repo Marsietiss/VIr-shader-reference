@@ -350,6 +350,31 @@ fn watch(at: usize, offset: usize, w: &Wave) {
     });
 }
 
+/// A loop over the two halves of a 64-lane wave: the low half first, the high half kept in `dst`.
+fn subvector(w: &mut Wave, name: &str, dst: Option<Operand>, next: usize, imm: u16) -> R<()> {
+    let jump = (next as i64 + 4 * i64::from(imm as i16)) as usize;
+    let kept = w.scalar(&dst.ok_or("a destination")?, false)? as u32;
+    let (low, high) = (w.s[EXEC], w.s[EXEC + 1]);
+    if name.ends_with("begin") {
+        if low == 0 && high == 0 {
+            w.pc = jump;
+        } else if low == 0 {
+            w.set_op(dst, 0)?;
+        } else {
+            w.set_op(dst, high.into())?;
+            w.s[EXEC + 1] = 0;
+        }
+    } else if high != 0 {
+        w.s[EXEC] = kept;
+    } else if kept != 0 {
+        w.s[EXEC + 1] = kept;
+        w.set_op(dst, low.into())?;
+        w.s[EXEC] = 0;
+        w.pc = jump;
+    }
+    Ok(())
+}
+
 fn step(m: &mut Machine, w: &mut Wave, inst: &Instruction, fields: &Fields) -> R<()> {
     let next = inst.offset + 4 * inst.words.len();
     w.pc = next;
@@ -399,6 +424,18 @@ fn step(m: &mut Machine, w: &mut Wave, inst: &Instruction, fields: &Fields) -> R
                     w.pc = w.scalar(&src[0], false)?.wrapping_sub(CODE) as usize;
                     return Ok(());
                 }
+                "s_swappc_b64" => {
+                    let to = w.scalar(&src[0], false)?;
+                    w.set_op(*dst, CODE + next as u64)?;
+                    w.pc = to.wrapping_sub(CODE) as usize;
+                    return Ok(());
+                }
+                "s_call_b64" => {
+                    w.set_op(*dst, CODE + next as u64)?;
+                    w.pc = (next as i64 + 4 * i64::from(imm.unwrap_or(0) as i16)) as usize;
+                    return Ok(());
+                }
+                "s_subvector_loop_begin" | "s_subvector_loop_end" => return subvector(w, name, *dst, next, imm.unwrap_or(0)),
                 _ => {}
             }
             super::scalar::alu(w, name, *dst, src, *imm, inst.encoding == Encoding::Sopk)
@@ -438,11 +475,12 @@ fn smem(m: &mut Machine, w: &mut Wave, name: &str, data: &Option<Operand>, base:
         return Err("not in the reference".to_owned());
     };
     let from = usize::from(*from);
-    let sum = w.scalar(soffset, false)?.wrapping_add(offset as i64 as u64);
+    // (the low two bits of every part count as zero, each before the sum: the guide's 7.2, and the chip)
+    let sum = (w.scalar(soffset, false)? & !3).wrapping_add(offset as i64 as u64 & !3);
     let n = dwords(name);
     let mut got = Vec::with_capacity(n);
     if name.starts_with("s_load_dword") {
-        let at = w.pair(from).wrapping_add(sum) & !3;
+        let at = (w.pair(from) & !3).wrapping_add(sum);
         for k in 0..n {
             got.push(m.mem.read(at + 4 * k as u64, 4)?);
         }
@@ -707,11 +745,7 @@ fn formatted(m: &mut Machine, w: &mut Wave, name: &str, data: Option<Operand>, a
                 } else {
                     // two components to a register, the first in its low half
                     let half = w.v[reg + k / 2][lane] >> (16 * (k % 2)) & 0xffff;
-                    match format.kind {
-                        Kind::Uint => half,
-                        Kind::Sint => half as u16 as i16 as u32,
-                        _ => num::round(num::value(half.into(), num::F16, false), num::F32, 0, false) as u32,
-                    }
+                    format.widen(half)
                 };
             }
             // (a component the instruction does not give is 0)
@@ -762,13 +796,7 @@ fn formatted(m: &mut Machine, w: &mut Wave, name: &str, data: Option<Operand>, a
             w.v[reg + k][lane] = x;
             continue;
         }
-        // (the chip: whole numbers are held at the half's ends, a float format's are cut toward zero)
-        let half = match format.kind {
-            Kind::Uint => x.min(0xffff),
-            Kind::Sint => (x as i32).clamp(i16::MIN.into(), i16::MAX.into()) as u32 & 0xffff,
-            Kind::Float => super::formats::cut(x, num::F16),
-            _ => num::round(num::value(x.into(), num::F32, false), num::F16, 0, false) as u32,
-        };
+        let half = format.narrow(x);
         let r = &mut w.v[reg + k / 2][lane];
         *r = if k % 2 == 1 { *r & 0xffff | half << 16 } else if k + 1 == n { *r & 0xffff_0000 | half } else { half };
     }

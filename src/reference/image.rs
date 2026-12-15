@@ -150,8 +150,8 @@ impl Image {
     /// A texel's four components after the descriptor's select; zeros outside.
     fn texel(&self, m: &mut Machine, at: [i64; 3]) -> R<[u32; 4]> {
         let Some(place) = self.place(at) else {
-            m.open.insert("the fourth component of an image load outside the image");
-            return Ok([0; 4]);
+            // (0, but a select of 1 stays 1: gfx1036, imgop2.py)
+            return Ok(self.select.map(|s| if s == 1 { self.format.one() } else { 0 }));
         };
         let bytes = (0..self.format.size() as u64).map(|k| m.mem.read(place + k, 1).map(|b| b as u8)).collect::<R<Vec<_>>>()?;
         let c = self.format.read(&bytes);
@@ -247,6 +247,37 @@ impl Sampler {
     }
 }
 
+/// What a sample's or a gather's name says.
+#[derive(Default)]
+struct Form {
+    gather: bool,
+    offsets: bool,
+    bias: bool,
+    compare: bool,
+    slopes: bool,
+}
+
+impl Form {
+    fn of(name: &str) -> Option<Form> {
+        let (gather, rest) = match name.strip_prefix("image_gather4") {
+            Some(rest) => (true, rest),
+            None => (false, name.strip_prefix("image_sample")?),
+        };
+        let mut f = Form { gather, ..Form::default() };
+        for part in rest.split('_').skip(1) {
+            match part {
+                "o" => f.offsets = true,
+                "b" => f.bias = true,
+                "c" => f.compare = true,
+                "d" | "cd" => f.slopes = true,
+                "l" | "lz" | "cl" => {}
+                _ => return None,
+            }
+        }
+        Some(f)
+    }
+}
+
 /// The clamp whose texels outside the image are the border's.
 const BORDER: u32 = 6;
 
@@ -311,8 +342,9 @@ pub(super) fn image(m: &mut Machine, w: &mut Wave, name: &str, fields: &Fields) 
         if !*unorm {
             return Err("an image atomic of normalised coordinates".to_owned());
         }
-        if !image.whole() || image.format.size() != 4 || image.format.bits[1] != 0 {
-            return Err("an image atomic on a format other than R32 uint or sint".to_owned());
+        // (the instruction says what the bits are, the format does not: gfx1036, imgop2.py)
+        if image.format.size() != 4 || image.format.bits[1] != 0 {
+            return Err("an image atomic on a format other than a 32-bit one of one component".to_owned());
         }
         for &l in &on {
             let x = w.vreg(to)[l];
@@ -332,8 +364,9 @@ pub(super) fn image(m: &mut Machine, w: &mut Wave, name: &str, fields: &Fields) 
         return Ok(());
     }
     let mut out: Vec<(usize, [u32; 4])> = Vec::with_capacity(on.len());
+    let mut filtered = false;
     match name {
-        "image_load" | "image_load_mip" | "image_store" if !*unorm => return Err("an image load of normalised coordinates".to_owned()),
+        "image_load" | "image_load_mip" | "image_store" | "image_store_mip" if !*unorm => return Err("an image load of normalised coordinates".to_owned()),
         "image_load" => {
             for &l in &on {
                 out.push((l, image.texel(m, places(w, l))?));
@@ -347,33 +380,41 @@ pub(super) fn image(m: &mut Machine, w: &mut Wave, name: &str, fields: &Fields) 
             }
         }
         // The level comes in the first register; the image's width, height, depth or layers, and levels
-        // come back as whole numbers. (A level the image does not have is not known here.)
+        // come back as whole numbers; 0 for an axis the image does not have, and for all of a level it does
+        // not have (gfx1036, imgop2.py).
         "image_get_resinfo" => {
-            let counts = [image.size[0], image.size[1], image.size[2], 1];
+            let [x, y, z] = image.size;
+            let counts = match image.kind {
+                Shape::D1 => [x, 0, 0, 1],
+                Shape::D2 => [x, y, 0, 1],
+                _ => [x, y, z, 1],
+            };
             for &l in &on {
-                if w.vreg(regs[0])[l] != 0 {
-                    m.open.insert("the size of a level an image does not have");
-                }
-                out.push((l, counts));
+                out.push((l, if w.vreg(regs[0])[l] == 0 { counts } else { [0, 0, 0, 1] }));
             }
         }
-        "image_store" => {
-            if *d16 {
-                return Err("a 16-bit image store".to_owned());
+        // (a component left out is 0; the view's selects as a formatted buffer store's: gfx1036, imgop2.py)
+        "image_store" | "image_store_mip" => {
+            let (from, sure) = image.format.sources(image.select);
+            if !sure {
+                m.open.insert("what an image store makes of these selects");
             }
             for &l in &on {
                 let mut c = [0; 4];
-                let mut r = to;
+                let mut r = 0;
                 for (k, c) in c.iter_mut().enumerate() {
                     if dmask >> k & 1 == 1 {
-                        *c = w.vreg(r)[l];
+                        *c = if *d16 { image.format.widen(w.vreg(to + r / 2)[l] >> (16 * (r % 2)) & 0xffff) } else { w.vreg(to + r)[l] };
                         r += 1;
-                    } else if image.format.bits[k] != 0 {
-                        m.open.insert("the components an image store leaves out");
                     }
                 }
-                let bytes = image.format.write(c);
-                if let Some(p) = image.place(places(w, l)) {
+                let bytes = image.format.write(from.map(|s| match s {
+                    Ok(r) => c[r],
+                    Err(1) => image.format.one(),
+                    Err(_) => 0,
+                }));
+                let level = if name == "image_store_mip" { w.vreg(regs[coords])[l] } else { 0 };
+                if let Some(p) = image.place(places(w, l)).filter(|_| level == 0) {
                     for (k, b) in bytes.into_iter().enumerate() {
                         m.mem.write(p + k as u64, 1, b.into())?;
                     }
@@ -381,23 +422,30 @@ pub(super) fn image(m: &mut Machine, w: &mut Wave, name: &str, fields: &Fields) 
             }
             return Ok(());
         }
-        "image_sample" | "image_sample_b" | "image_sample_l" | "image_sample_lz" | "image_sample_c_lz" | "image_gather4_lz" | "image_gather4_lz_o" => {
+        _ if Form::of(name).is_some() => {
+            let f = Form::of(name).unwrap_or_default();
             let Some(Operand::Scalar { code, .. }) = *sampler else { return Err("a sampler outside the scalars".to_owned()) };
             let s = Sampler::of(&w.s[usize::from(code)..usize::from(code) + 4])?;
             if *unorm {
                 return Err("a sample of unnormalised coordinates".to_owned());
             }
+            filtered = s.linear && !f.gather && image.format.kind == Kind::Float && image.format.bits.iter().all(|&b| b < 32);
+            // The registers in order: texel offsets (six bits with a sign for each axis, a byte apart), the level's
+            // bias, the compare value, the slopes, the coordinates, the level or its clamp. With one level the
+            // bias, the slopes and the level choose nothing (gfx1036, builds\igpu-oracle\imgop.py).
+            let slopes = match image.kind {
+                Shape::D1 => 2,
+                Shape::D3 => 6,
+                _ => 4,
+            };
+            let value = usize::from(f.offsets) + usize::from(f.bias);
+            let first = value + usize::from(f.compare) + if f.slopes { slopes } else { 0 };
             for &l in &on {
-                // (the level's bias comes first; with one level it changes nothing)
-                // (so do a gather's texel offsets: six bits with a sign for each axis, a byte apart)
-                let moved = name == "image_gather4_lz_o";
-                // (and a compare sample's value)
-                let skip = usize::from(name == "image_sample_b" || moved || name == "image_sample_c_lz");
-                let compare = (name == "image_sample_c_lz").then(|| f32::from_bits(w.vreg(regs[0])[l]));
-                let by = if moved { w.vreg(regs[0])[l] } else { 0 };
-                let by = [0, 8].map(|s| i64::from((by >> s << 26) as i32 >> 26));
-                let at = std::array::from_fn(|k| if k < coords { f32::from_bits(w.vreg(regs[k + skip])[l]) } else { 0.0 });
-                let got = if name.starts_with("image_gather4") { gather(m, &image, &s, at, by, *dmask)? } else { sample(m, &image, &s, at, compare)? };
+                let by = if f.offsets { w.vreg(regs[0])[l] } else { 0 };
+                let by = [0, 8, 16].map(|s| i64::from((by >> s << 26) as i32 >> 26));
+                let compare = f.compare.then(|| f32::from_bits(w.vreg(regs[value])[l]));
+                let at = std::array::from_fn(|k| if k < coords { f32::from_bits(w.vreg(regs[first + k])[l]) } else { 0.0 });
+                let got = if f.gather { gather(m, &image, &s, at, by, *dmask, compare)? } else { sample(m, &image, &s, at, by, compare)? };
                 out.push((l, got));
             }
         }
@@ -411,12 +459,8 @@ pub(super) fn image(m: &mut Machine, w: &mut Wave, name: &str, fields: &Fields) 
                 put(w, to + n, l, c[k]);
                 continue;
             }
-            let half = if image.whole() {
-                c[k] & 0xffff
-            } else {
-                m.open.insert("how a 16-bit image result rounds");
-                num::round(num::value(c[k].into(), num::F32, false), num::F16, 0, false) as u32
-            };
+            // (what a filter makes of halves goes to the nearest; all else as a load: gfx1036, imgop2.py)
+            let half = if filtered { num::round(num::value(c[k].into(), num::F32, false), num::F16, 0, false) as u32 } else { image.format.narrow(c[k]) };
             let old = w.vreg(to + n / 2)[l];
             let x = match (n % 2, n + 1 == kept.len()) {
                 (1, _) => old & 0xffff | half << 16,
@@ -449,13 +493,20 @@ fn cut(u: f32) -> f64 {
     (f64::from(u) * one).floor() / one
 }
 
-/// The lower texel on each axis and the weight of the next one, in 256ths.
-fn footprint(m: &mut Machine, image: &Image, at: [f32; 3], axis: usize) -> (i64, f64) {
-    let x = f64::from(at[axis]) * f64::from(image.size[axis]);
-    if (x.is_nan() && !card_place()) || x.abs() > 1e9 {
-        m.open.insert("a sample at a coordinate that is no number or far outside");
-        return (0, 0.0);
+/// A coordinate as the chip takes it (gfx1036, pl.py and imgop3.py): a NaN is 0; one that repeats counts from its own
+/// image on (an infinity 0); any other far outside is held there.
+fn tame(u: f32, clamp: u32) -> f64 {
+    match u {
+        u if u.is_nan() => 0.0,
+        u if clamp > 1 => f64::from(u).clamp(-1e5, 1e5),
+        u if u.is_infinite() => 0.0,
+        u => f64::from(u) % 2.0,
     }
+}
+
+/// The lower texel on each axis and the weight of the next one, in 256ths.
+fn footprint(image: &Image, s: &Sampler, at: [f32; 3], axis: usize) -> (i64, f64) {
+    let x = tame(at[axis], s.clamp[axis]) * f64::from(image.size[axis]);
     if card_place() {
         let fixed = ((cut(at[axis]) * f64::from(image.size[axis]) - 0.5) * 256.0 + 0.5).floor();
         return ((fixed / 256.0).floor() as i64, fixed.rem_euclid(256.0) / 256.0);
@@ -502,14 +553,63 @@ fn unorm_filter(s: u64, bits: u32) -> u32 {
     ((kept as f64 * 2f64.powi(drop as i32 - 34)) as f32).to_bits()
 }
 
-/// gfx1036's filter of 32-bit float texels: `terms` are (texel bits, weight in 2^-`wbits`). The exact
-/// sum is floored (toward -infinity) to 35 significant bits, rounded to 29 bits (a half to the even
-/// one), then to the f32 (a half to the even one). Fits every lane of builds\igpu-oracle\floatsum3.py
-/// (655,360 lanes: 2x2 R32F probes at all 256x256 weights, single texels and cancelling ones; a floor
-/// to 34 or 36 bits, a cut toward zero or halves up at 29 bits each miss) and blendfit7.py (9,780 random
-/// R32F/RGBA32F blend components; exact rounding fits 9,637). Finite texels only; the guide does not say.
-fn float_filter(terms: &[(u32, u64)], wbits: i32) -> u32 {
-    float_round(float_sum(terms), wbits)
+/// gfx1036's filter takes up to four texels a pass: a 2-D filter is one pass, a 3-D one a pass for each
+/// slice, a cube's corner four ([`four`]). Within a pass the sum of texel x weight is exact. This is how
+/// floats add the passes up (`sums`, [`float_sum`]): the running sum keeps 34 bits below the leading bit of
+/// the largest pass so far, what falls below is floored (toward -infinity); a carry past that bit moves it
+/// up one; a sum of 0 starts anew. At the end 28 bits below it are kept (a half to the even one), then the f32.
+/// Nothing is normalised in between: terms that cancel leave a coarse result. No lane differs:
+/// builds\igpu-oracle\accu.py (56,000 corner texels of cancelling triples), f4.py (32,768 3-D samples),
+/// f7.py (22,702 filtered corners), floatsum3.py (655,360 2-D). The guide does not say.
+fn passes(sums: &[[u64; 5]], wbits: i32) -> u32 {
+    let (mut s, mut top) = (0i64, 0i32);
+    for &x in sums {
+        let Some((n, t)) = head(x) else { continue };
+        if s == 0 {
+            (s, top) = (n, t);
+            continue;
+        }
+        let high = top.max(t);
+        s = (s >> (high - top).min(63)) + (n >> (high - t).min(63));
+        top = high;
+        if s.unsigned_abs() >> 35 != 0 {
+            s >>= 1;
+            top += 1;
+        }
+    }
+    let (q, rest) = (s >> 6, s & 63);
+    let q = if rest > 32 || (rest == 32 && q & 1 == 1) { q + 1 } else { q };
+    ((q as f64 * 2f64.powi(top - 28 - 149 - wbits)) as f32).to_bits()
+}
+
+/// A sum floored to 34 bits below its leading bit, and that bit's place; `None` for 0.
+fn head(x: [u64; 5]) -> Option<(i64, i32)> {
+    let top = len320(x) - 1;
+    if top < 0 {
+        return None;
+    }
+    let lo = top - 34;
+    // (two's complement: cutting the low bits off floors)
+    let bits = |i: i32| -> u64 {
+        let (limb, off) = (i.div_euclid(64), i.rem_euclid(64));
+        let at = |k: i32| if k < 0 { 0 } else { x.get(k as usize).copied().unwrap_or(if x[4] >> 63 == 1 { u64::MAX } else { 0 }) };
+        at(limb) >> off | if off > 0 { at(limb + 1) << (64 - off) } else { 0 }
+    };
+    Some((bits(lo) as i64, top))
+}
+
+/// The same for unorm texels: each pass's sum (texel x weight in 2^-`wbits`) is rounded to 19 bits below the
+/// point, a half to the even one, and the passes' sum goes through [`unorm_filter`]. No lane differs:
+/// f9.py (3,028 R8 corners), f10.py (9,216 3-D samples of R8, RGBA8 and R16), f11.py (3,029 R16 corners).
+fn unorm_passes(sums: &[u64], wbits: u32, bits: u32) -> u32 {
+    let round = |x: u64, d: u32| {
+        let (q, rest, half) = (x >> d, x & ((1 << d) - 1), 1u64 << d >> 1);
+        if d > 0 && (rest > half || (rest == half && q & 1 == 1)) { q + 1 } else { q }
+    };
+    if wbits <= 19 {
+        return unorm_filter(sums.iter().sum::<u64>() << (19 - wbits) >> 3, bits);
+    }
+    unorm_filter(round(sums.iter().map(|&x| round(x, wbits - 19)).sum(), 6) << 3, bits)
 }
 
 /// The exact sum of texel x weight in units of 2^(-149 - wbits), two's complement over 320 bits.
@@ -542,16 +642,6 @@ fn float_sum(terms: &[(u32, u64)]) -> [u64; 5] {
     acc
 }
 
-fn add320(a: &mut [u64; 5], b: [u64; 5]) {
-    let mut carry = false;
-    for (a, b) in a.iter_mut().zip(b) {
-        let (t, c1) = a.overflowing_add(b);
-        let (t, c2) = t.overflowing_add(u64::from(carry));
-        *a = t;
-        carry = c1 || c2;
-    }
-}
-
 /// The length in bits of the magnitude of a 320-bit two's complement number (0 for 0).
 fn len320(x: [u64; 5]) -> i32 {
     let mut x = x;
@@ -561,92 +651,15 @@ fn len320(x: [u64; 5]) -> i32 {
     (0..5).rev().find(|&i| x[i] != 0).map_or(0, |i| i as i32 * 64 + 64 - x[i].leading_zeros() as i32)
 }
 
-/// A 3-D filter's two slices (each an exact sum, z weight included): when both are not 0 their sum is
-/// rounded, a half to the even one, to the grid 29 bits below the larger one's leading bit
-/// (builds\igpu-oracle\vol3dz3.py, vol3dfit5.py: 220,729 of 221,880 lanes; one sum alone 217,369).
-fn float_slices(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
-    let (la, lb) = (len320(a), len320(b));
-    let mut s = a;
-    add320(&mut s, b);
-    if la == 0 || lb == 0 {
-        return s;
-    }
-    let sh = la.max(lb) - 29;
-    if sh <= 0 {
-        return s;
-    }
-    let negative = s[4] >> 63 == 1;
-    if negative {
-        negate(&mut s);
-    }
-    let bit = |x: &[u64; 5], i: i32| x[(i / 64) as usize] >> (i % 64) & 1 == 1;
-    let half = bit(&s, sh - 1);
-    let rest = (0..sh - 1).any(|i| bit(&s, i));
-    let up = half && (rest || bit(&s, sh));
-    for i in 0..sh {
-        s[(i / 64) as usize] &= !(1u64 << (i % 64));
-    }
-    if up {
-        let mut one = [0u64; 5];
-        one[(sh / 64) as usize] = 1 << (sh % 64);
-        add320(&mut s, one);
-    }
-    if negative {
-        negate(&mut s);
-    }
-    s
-}
-
-/// [`float_filter`]'s rounding of an exact sum: floored to 35 bits, to 29 bits, to the f32.
-fn float_round(acc: [u64; 5], wbits: i32) -> u32 {
-    let mut acc = acc;
-    let negative = acc[4] >> 63 == 1;
-    if negative {
-        negate(&mut acc);
-    }
-    let Some(top) = (0..5).rev().find(|&i| acc[i] != 0) else {
-        return 0;
-    };
-    let len = top as i32 * 64 + 64 - acc[top].leading_zeros() as i32;
-    // the magnitude's bits from `lo` up (at most 64 of them), and whether any bit below `lo` is set
-    let take = |lo: i32| -> (u64, bool) {
-        if lo <= 0 {
-            return (acc[0] << -lo, false);
-        }
-        let (limb, off) = ((lo / 64) as usize, lo % 64);
-        let mut v = acc[limb] >> off;
-        if off > 0 && limb + 1 < 5 {
-            v |= acc[limb + 1] << (64 - off);
-        }
-        let below = acc[..limb].iter().any(|&a| a != 0) || acc[limb] & ((1u64 << off) - 1) != 0;
-        (v, below)
-    };
-    let mut shift = (len - 35).max(0);
-    let (mut q, below) = take(shift);
-    if negative && below {
-        q += 1;
-    }
-    for p in [29, 24] {
-        let n = 64 - q.leading_zeros() as i32;
-        if n > p {
-            let d = n - p;
-            let (k, r, half) = (q >> d, q & ((1u64 << d) - 1), 1u64 << (d - 1));
-            q = if r > half || (r == half && k & 1 == 1) { k + 1 } else { k };
-            shift += d;
-        }
-    }
-    let v = q as f64 * 2f64.powi(shift - 149 - wbits);
-    (if negative { -v } else { v } as f32).to_bits()
-}
-
 /// gfx1036's filter of 32 or 16-bit float texels (`terms`: f32 texel bits, weight in 65536ths, weights
 /// above 0 only, in 2^-`wbits`), from builds\igpu-oracle\blendspec.py, floatdenorm.py and the floatw2d.py probes:
 /// a NaN, or +inf with -inf, among the texels gives 0xffc00000; else an infinity gives itself. An f32
 /// denormal texel counts as 0 (floatw2d 0:3f7565c0 3:80011111: flushed 65,536 of 65,536, kept misses
 /// the 201 lanes where it decides a 29-bit tie); a half's denormal is a normal f32 and stays. Halves
-/// are aligned first ([`halves_aligned`]). The sum by [`float_filter`]; a result below 2^-126 is +0,
+/// are aligned first, each pass alone ([`halves_aligned`]). The sum by [`passes`]; a result below 2^-126 is +0,
 /// and so is a zero sum (all texels -0: +0 at every weight but a lone texel of full weight, -0).
-fn float_lanes(t: &[(u32, u64)], half: bool, wbits: i32, z: &[u8]) -> u32 {
+fn float_lanes(groups: &[Vec<(u32, u64)>], half: bool, wbits: i32) -> u32 {
+    let t: Vec<(u32, u64)> = groups.concat();
     let nan = t.iter().any(|&(b, _)| b & 0x7fff_ffff > 0x7f80_0000);
     let (up, down) = (t.iter().any(|&(b, _)| b == 0x7f80_0000), t.iter().any(|&(b, _)| b == 0xff80_0000));
     if nan || (up && down) {
@@ -655,17 +668,15 @@ fn float_lanes(t: &[(u32, u64)], half: bool, wbits: i32, z: &[u8]) -> u32 {
     if up || down {
         return if up { 0x7f80_0000 } else { 0xff80_0000 };
     }
-    let t: Vec<(u32, u64)> = t.iter().map(|&(b, w)| (if b >> 23 & 255 == 0 { b & 0x8000_0000 } else { b }, w)).collect();
-    let t = if half { halves_aligned(&t) } else { t };
-    if let [(0x8000_0000, _)] = t[..] {
+    if let [(0x8000_0000..=0x807f_ffff, _)] = t[..] {
         return 0x8000_0000;
     }
-    let r = if z.len() == t.len() && !z.is_empty() {
-        let slice = |k: u8| float_sum(&t.iter().zip(z).filter(|&(_, &zz)| zz == k).map(|(&x, _)| x).collect::<Vec<_>>());
-        float_round(float_slices(slice(0), slice(1)), wbits)
-    } else {
-        float_filter(&t, wbits)
+    let flush = |&(b, w): &(u32, u64)| (if b >> 23 & 255 == 0 { b & 0x8000_0000 } else { b }, w);
+    let sum = |g: &Vec<(u32, u64)>| {
+        let g: Vec<_> = g.iter().map(flush).collect();
+        float_sum(&if half { halves_aligned(&g) } else { g })
     };
+    let r = passes(&groups.iter().map(sum).collect::<Vec<_>>(), wbits);
     if r >> 23 & 255 == 0 { 0 } else { r }
 }
 
@@ -698,17 +709,18 @@ fn negate(x: &mut [u64; 5]) {
 
 #[test]
 fn a_float_filter_gives_what_the_chip_gives() {
+    let one_pass = |t: &[(u32, u64)], wbits| passes(&[float_sum(t)], wbits);
     // chip (floatw2d.py): texel 1 + 2^-23 alone at weight 95/65536 gives 0x3abe0002 (exact rounding:
     // 0x3abe0001); 0x3f800001 at (256-a)(256-b) with 0xbf7fffff at a(256-b), b 74 a 59, gives
     // 0x3ec43802 (the floor at 35 bits decides). Planted: the exactly rounded sum must differ.
     let t = |x: f32| x.to_bits();
     let one_up = f32::from_bits(0x3f80_0001);
-    assert_eq!(float_filter(&[(t(one_up), 95)], 16), 0x3abe_0002);
+    assert_eq!(one_pass(&[(t(one_up), 95)], 16), 0x3abe_0002);
     assert_ne!((f64::from(one_up) * 95.0 / 65536.0) as f32, f32::from_bits(0x3abe_0002), "planted");
     let pair = [(0x3f80_0001, 197 * 182), (0xbf7f_ffff, 59 * 182)];
-    assert_eq!(float_filter(&pair, 16), 0x3ec4_3802);
-    assert_eq!(float_filter(&[(t(1.5), 65536)], 16), t(1.5));
-    assert_eq!(float_filter(&[(t(-2.0), 32768), (t(2.0), 32768)], 16), 0);
+    assert_eq!(one_pass(&pair, 16), 0x3ec4_3802);
+    assert_eq!(one_pass(&[(t(1.5), 65536)], 16), t(1.5));
+    assert_eq!(one_pass(&[(t(-2.0), 32768), (t(2.0), 32768)], 16), 0);
     // halves (floatw2d.py HALF=1): 0x1742 at (256-a)(256-b) with 0xc42f at ab, a 1 b 1, gives
     // 0x3addd2e8: the small half keeps only its bits down to 21 below the large one's leading bit.
     // Planted: the halves unaligned must differ.
@@ -717,27 +729,33 @@ fn a_float_filter_gives_what_the_chip_gives() {
         (x & 0x8000) << 16 | ((x >> 10 & 31) + 112) << 23 | (x & 0x3ff) << 13
     };
     let pair = [(h(0x1742), 255 * 255), (h(0xc42f), 1)];
-    assert_eq!(float_filter(&halves_aligned(&pair), 16), 0x3add_d2e8);
-    assert_ne!(float_filter(&pair, 16), 0x3add_d2e8, "planted");
+    assert_eq!(one_pass(&halves_aligned(&pair), 16), 0x3add_d2e8);
+    assert_ne!(one_pass(&pair, 16), 0x3add_d2e8, "planted");
     // specials, flushes and zeros (blendspec.py, floatdenorm.py, floatw2d.py)
     let inf = f32::INFINITY.to_bits();
-    assert_eq!(float_lanes(&[(inf, 1), (t(1.0), 3)], false, 16, &[]), inf);
-    assert_eq!(float_lanes(&[(inf, 1), (inf | 1 << 31, 3)], false, 16, &[]), 0xffc0_0000);
-    assert_eq!(float_lanes(&[(0x7fc0_0000, 1), (t(1.0), 3)], true, 16, &[]), 0xffc0_0000);
-    assert_eq!(float_lanes(&[(0x0012_3456, 65536)], false, 16, &[]), 0);
-    assert_eq!(float_lanes(&[(0x8000_0000, 65536)], false, 16, &[]), 0x8000_0000);
-    assert_eq!(float_lanes(&[(0x8000_0000, 1), (0x8000_0000, 65535)], false, 16, &[]), 0);
+    assert_eq!(float_lanes(&[vec![(inf, 1), (t(1.0), 3)]], false, 16), inf);
+    assert_eq!(float_lanes(&[vec![(inf, 1), (inf | 1 << 31, 3)]], false, 16), 0xffc0_0000);
+    assert_eq!(float_lanes(&[vec![(0x7fc0_0000, 1), (t(1.0), 3)]], true, 16), 0xffc0_0000);
+    assert_eq!(float_lanes(&[vec![(0x0012_3456, 65536)]], false, 16), 0);
+    assert_eq!(float_lanes(&[vec![(0x8000_0000, 65536)]], false, 16), 0x8000_0000);
+    assert_eq!(float_lanes(&[vec![(0x8000_0000, 1), (0x8000_0000, 65535)]], false, 16), 0);
     // a lone negative f32 denormal: -0 at full weight, +0 below it (floatw2d 0:80011111, 65,536 lanes)
-    assert_eq!(float_lanes(&[(0x8001_1111, 65536)], false, 16, &[]), 0x8000_0000);
-    assert_eq!(float_lanes(&[(0x8001_1111, 65535), (0, 1)], false, 16, &[]), 0);
+    assert_eq!(float_lanes(&[vec![(0x8001_1111, 65536)]], false, 16), 0x8000_0000);
+    assert_eq!(float_lanes(&[vec![(0x8001_1111, 65535), (0, 1)]], false, 16), 0);
     // 0x3f7565c0 at (256-a)(256-b) with the denormal 0x80011111 at ab, a 50 b 8: the chip 0x3f3f4c22
     let pair = [(0x3f75_65c0, 206 * 248), (0x8001_1111, 400)];
-    assert_eq!(float_lanes(&pair, false, 16, &[]), 0x3f3f_4c22);
+    assert_eq!(float_lanes(&[pair.to_vec()], false, 16), 0x3f3f_4c22);
+    // a cube's corner texel from the three beside it (accu.py), where the running sum's carry decides the last
+    // place. Planted: one exact sum must differ.
+    let [on, u, v] = [0xc034_948e_u32, 0x3f9b_9e41, 0x3ffa_6f70];
+    let three = [[(u, 21845)], [(v, 21845)], [(on, 21846)]];
+    assert_eq!(passes(&three.map(|t| float_sum(&t)), 16), 0x3def_5644);
+    assert_ne!(one_pass(&three.concat(), 16), 0x3def_5644, "planted");
     // 3-D (vol3d.py 0:3fabcdef 4:bfa9876b, a 1 b 0 c 128): the chip 0x3c110f60; one exact sum gives 0x3c110f5f
     let cross = [(0x3fab_cdef, 65280 * 128), (0xbfa9_876b, 65280 * 128)];
-    assert_eq!(float_lanes(&cross, false, 24, &[0, 1]), 0x3c11_0f60);
-    assert_ne!(float_lanes(&cross, false, 24, &[]), 0x3c11_0f60, "planted: one sum must differ");
-    assert_ne!(float_filter(&pair, 16), float_filter(&pair[..1], 16), "planted: a kept denormal must differ here");
+    assert_eq!(float_lanes(&[vec![cross[0]], vec![cross[1]]], false, 24), 0x3c11_0f60);
+    assert_ne!(float_lanes(&[cross.to_vec()], false, 24), 0x3c11_0f60, "planted: one sum must differ");
+    assert_ne!(one_pass(&pair, 16), one_pass(&pair[..1], 16), "planted: a kept denormal must differ here");
 }
 
 #[test]
@@ -759,7 +777,16 @@ fn point_texel(x: f64) -> i64 {
     ((x * 256.0).round_ties_even() / 256.0).floor() as i64
 }
 
-fn sample(m: &mut Machine, image: &Image, s: &Sampler, at: [f32; 3], compare: Option<f32>) -> R<[u32; 4]> {
+/// The layer of an array a sample's third coordinate names, a half to the even one and a NaN 0 (gfx1036,
+/// pl2.py); 0 for any other image.
+fn layer(image: &Image, z: f32) -> i64 {
+    if image.kind != Shape::D2Array {
+        return 0;
+    }
+    f64::from(z).round_ties_even().clamp(0.0, f64::from(image.size[2] - 1)) as i64
+}
+
+fn sample(m: &mut Machine, image: &Image, s: &Sampler, at: [f32; 3], by: [i64; 3], compare: Option<f32>) -> R<[u32; 4]> {
     // A compare sample: each texel's compare (1 or 0) is filtered as a sample of it would be, and the result
     // goes to every component the descriptor selects X to W for; a 0 or 1 select stays 0 or 1 (gfx1036:
     // cmpprobe.py select; GEQUAL tells the two apart). A format that does not compare ([`depth_compare`])
@@ -788,28 +815,18 @@ fn sample(m: &mut Machine, image: &Image, s: &Sampler, at: [f32; 3], compare: Op
         Shape::D3 => 3,
         _ => 2,
     };
-    let layer = if image.kind == Shape::D2Array {
-        if at[2].is_nan() || (at[2] - at[2].floor() - 0.5).abs() < 1.0 / 256.0 {
-            m.open.insert("the array layer of a sample half way between two");
-        }
-        (f64::from(at[2]) + 0.5).floor().clamp(0.0, f64::from(image.size[2] - 1)) as i64
-    } else {
-        0
-    };
+    let layer = layer(image, at[2]);
     if !s.linear {
         let mut p = [0, 0, layer];
         for k in 0..axes {
-            let x = if card_place() { cut(at[k]) } else { f64::from(at[k]) } * f64::from(image.size[k]);
-            if x.is_nan() || x.abs() > 1e9 {
-                m.open.insert("a sample at a coordinate that is no number or far outside");
-            }
+            let x = if card_place() { cut(at[k]) } else { tame(at[k], s.clamp[k]) } * f64::from(image.size[k]);
             // gfx1036 (builds\igpu-oracle\pointfit.py, 2,940 lanes at widths 7, 64 and 1000, exact edges, 1/512 and
             // 1/1024 either side, one float step either side): the place is snapped to the nearest 256th of a
             // texel first, then the texel is the one below. So a sample within half a 256th under an edge takes
             // the upper texel. Ties: up and to even give the same texel (an edge is a multiple of 256, even).
             // The guide does not say. Under the test-only 5080 switch: the floor of its cut place, as before.
             let i = if card_place() { x.floor() as i64 } else { point_texel(x) };
-            p[k] = wrap(i, image.size[k], s.clamp[k])?;
+            p[k] = wrap(i + by[k], image.size[k], s.clamp[k])?;
         }
         if let Some(v) = compare {
             return Ok(finish((image.compared(m, s, p, v)? as f32).to_bits()));
@@ -821,7 +838,7 @@ fn sample(m: &mut Machine, image: &Image, s: &Sampler, at: [f32; 3], compare: Op
     }
     let mut low = [(0i64, 0f64); 3];
     for (k, l) in low.iter_mut().enumerate().take(axes) {
-        *l = footprint(m, image, at, k);
+        *l = footprint(image, s, at, k);
     }
     let mut sum = [0f64; 4];
     // An image of 8 or 16-bit unorm components, filtered on one or two axes, sums whole numbers
@@ -830,9 +847,8 @@ fn sample(m: &mut Machine, image: &Image, s: &Sampler, at: [f32; 3], compare: Op
     let unorm = image.format.kind == Kind::Unorm
         && matches!(bits, 8 | 16)
         && image.format.bits.iter().all(|&b| b == 0 || b == bits)
-        && axes <= 2
         && !card_place();
-    let mut whole = [0u64; 4];
+    let mut whole = [[0u64; 2]; 4];
     let float32 = image.format.kind == Kind::Float
         && image.format.bits.iter().all(|&b| b == 0 || b == 32)
         && axes <= 3
@@ -842,8 +858,11 @@ fn sample(m: &mut Machine, image: &Image, s: &Sampler, at: [f32; 3], compare: Op
         && image.format.bits.iter().all(|&b| b == 0 || (10..=16).contains(&b))
         && axes <= 3
         && !card_place();
-    let mut terms: [Vec<(u32, u64)>; 4] = Default::default();
-    let mut zs: Vec<u8> = Vec::new();
+    // (a pass for each slice of a 3-D image, one where the clamp makes both the same: same3d.py, 24,576 lanes)
+    let mut terms: [Vec<Vec<(u32, u64)>>; 4] = std::array::from_fn(|_| vec![Vec::new(); if axes == 3 { 2 } else { 1 }]);
+    let wbits = if axes == 3 { 24 } else { 16 };
+    let slice = |up: i64| wrap(low[2].0 + up + by[2], image.size[2], s.clamp[2]);
+    let apart = axes == 3 && slice(0)? != slice(1)?;
     for corner in 0..1usize << axes {
         let (mut p, mut weight) = ([0, 0, layer], 1.0);
         let mut w65536 = if axes == 1 { 256 } else { 1 };
@@ -853,7 +872,7 @@ fn sample(m: &mut Machine, image: &Image, s: &Sampler, at: [f32; 3], compare: Op
         }
         for k in 0..axes {
             let up = corner >> k & 1;
-            p[k] = wrap(low[k].0 + up as i64, image.size[k], s.clamp[k])?;
+            p[k] = wrap(low[k].0 + up as i64 + by[k], image.size[k], s.clamp[k])?;
             weight *= if up == 1 { low[k].1 } else { 1.0 - low[k].1 };
         }
         if axes == 2 && card_place() {
@@ -866,14 +885,14 @@ fn sample(m: &mut Machine, image: &Image, s: &Sampler, at: [f32; 3], compare: Op
         if let Some(v) = compare {
             let c = image.compared(m, s, p, v)?;
             sum[0] += weight * c;
-            whole[0] += w65536 * (c as u64) * ((1 << bits) - 1);
+            whole[0][0] += w65536 * (c as u64) * ((1 << bits) - 1);
             continue;
         }
         let c = image.sampled(m, s, p)?;
         if unorm {
             let full = f64::from((1u32 << bits) - 1);
             for (s, c) in whole.iter_mut().zip(c) {
-                *s += w65536 * (f64::from(f32::from_bits(c)) * full).round() as u64;
+                s[if apart { corner >> 2 } else { 0 }] += w65536 * (f64::from(f32::from_bits(c)) * full).round() as u64;
             }
             continue;
         }
@@ -882,16 +901,13 @@ fn sample(m: &mut Machine, image: &Image, s: &Sampler, at: [f32; 3], compare: Op
                 *s += weight * f64::from(f32::from_bits(c));
             }
             for (t, c) in terms.iter_mut().zip(c) {
-                t.push((c, w65536));
-            }
-            if axes == 3 {
-                zs.push((corner >> 2) as u8);
+                t[if apart { corner >> 2 } else { 0 }].push((c, w65536));
             }
         }
     }
     if compare.is_some() {
         if unorm {
-            return Ok(finish(unorm_filter(whole[0], bits)));
+            return Ok(finish(unorm_filter(whole[0][0], bits)));
         }
         if image.format.kind == Kind::Unorm {
             m.open.insert("the last places of a filtered compare of a unorm image");
@@ -900,17 +916,11 @@ fn sample(m: &mut Machine, image: &Image, s: &Sampler, at: [f32; 3], compare: Op
         return Ok(finish((sum[0] as f32).to_bits()));
     }
     if unorm {
-        return Ok(whole.map(|s| unorm_filter(s, bits)));
+        return Ok(whole.map(|s| unorm_passes(&s, wbits, bits)));
     }
     // 32 and 16-bit floats: the chip's filter, specials and zeros included ([`float_lanes`])
     if float32 || half16 {
-        if axes == 3 {
-            // (each z slice an exact sum, the two rounded together on the larger one's 29-bit grid
-            // ([`float_slices`]), then the 2-D rounding: 220,729 of 221,880 lanes of vol3d.py's probes,
-            // about 125 real misses left; one exact sum of the eight fits 217,369)
-            m.open.insert("the last places of a 3-D filter where its terms cancel");
-        }
-        return Ok(terms.each_ref().map(|t| float_lanes(t, half16, if axes == 3 { 24 } else { 16 }, &zs)));
+        return Ok(terms.each_ref().map(|t| float_lanes(t, half16, wbits as i32)));
     }
     m.open.insert("the last places of a filtered sample");
     Ok(sum.map(|v| ((v + v * super::num::nudge() * f64::from(f32::EPSILON)) as f32).to_bits()))
@@ -944,6 +954,19 @@ fn cube_neighbour(face: i64, i: i64, j: i64, w: i64) -> Option<[i64; 3]> {
     Some([to(dot(s2)), to(dot(t2)), base + g as i64])
 }
 
+/// The place on a cube's face of width `w`: the coordinates are held to the face, 1 to 2, a NaN to 1, whatever
+/// the sampler's clamp (gfx1036, pl2.py, imgop3.py).
+fn face_place(at: [f32; 3], w: i64) -> [f64; 2] {
+    [at[0], at[1]].map(|c| if c.is_nan() { 0.0 } else { (f64::from(c).clamp(1.0, 2.0) - 1.0) * w as f64 })
+}
+
+/// The face's number is 8 times the cube's in an array and the face: the number cut toward zero, NaN and infinity 0; the cube
+/// held to the array, the face to 5. Face -1 is face 5 and 100 face 4 (cubeprobe.py point).
+fn cube_face(image: &Image, z: f32) -> i64 {
+    let n = if !z.is_finite() { 0 } else { f64::from(z).trunc().clamp(-1e15, 1e15) as i64 };
+    n.div_euclid(8).clamp(0, i64::from(image.size[2] / 6) - 1) * 6 + n.rem_euclid(8).min(5)
+}
+
 /// A sample of a cube image at the place the title gives it: `s / 2|ma| + 1.5`, `t / 2|ma| + 1.5` and the
 /// face's number (gfx1036, builds\igpu-oracle\cubeprobe.py and cubefit.py; the guide does not say):
 /// the place on the face is the coordinate less 1 (the face's number below). A point sample stays on its face, held to its edges. A filter takes a texel past an
@@ -954,21 +977,11 @@ fn cube(m: &mut Machine, image: &Image, s: &Sampler, at: [f32; 3]) -> R<[u32; 4]
     if image.size[1] != image.size[0] {
         return Err("a cube image whose faces are not square".to_owned());
     }
-    if s.clamp != [2, 2, 2] {
-        m.open.insert("a cube sample of a sampler that does not clamp to the edge");
-    }
     if image.size[2] % 6 != 0 {
         return Err("a cube image whose layers are not whole cubes".to_owned());
     }
-    // (the face's number is 8 times the cube's in an array and the face: the number cut down, NaN 0; the
-    // cube held to the array, the face to 5. Face -1 is face 5 and 100 face 4: cubeprobe.py point)
-    let n = if at[2].is_nan() { 0 } else { f64::from(at[2]).floor().clamp(-1e9, 1e9) as i64 };
-    let face = n.div_euclid(8).clamp(0, i64::from(image.size[2] / 6) - 1) * 6 + n.rem_euclid(8).min(5);
-    let x = [at[0], at[1]].map(|c| (f64::from(c) - 1.0) * w as f64);
-    if x.iter().any(|x| x.is_nan() || x.abs() > 1e9) {
-        m.open.insert("a sample at a coordinate that is no number or far outside");
-        return Ok([0; 4]);
-    }
+    let face = cube_face(image, at[2]);
+    let x = face_place(at, w);
     let edge = |i: i64| i.clamp(0, w - 1);
     if !s.linear {
         return image.picked(m, s, [edge(point_texel(x[0])), edge(point_texel(x[1])), face]);
@@ -986,58 +999,50 @@ fn cube(m: &mut Machine, image: &Image, s: &Sampler, at: [f32; 3]) -> R<[u32; 4]
             None => None,
         };
     }
-    // weights in 2^-32. At a corner, where three faces meet, the missing texel's weight goes 21846/65536
-    // to the texel on the face (the one opposite it) and 21845/65536 to each texel past an edge
-    // (builds\igpu-oracle\cubecorner9.py: least squares 21846.00, 21844.998, 21845.002; cubecorner10.py
-    // under the f32 filter rule: 165 of 165 corner lanes; the plain mean fits 33)
     let (wa, wb) = ((a * 256.0) as u64, (b * 256.0) as u64);
-    let mut weight = [(256 - wa) * (256 - wb), wa * (256 - wb), (256 - wa) * wb, wa * wb].map(|w| w << 16);
-    if let Some(k) = texels.iter().position(Option::is_none) {
-        if image.format.kind != Kind::Float || !image.format.bits.iter().all(|&b| b == 0 || b == 32) {
-            // (R16F 202 of 246 corner lanes, R8 unorm 243 of 246, cubefmtfit*.py; every plain lane fits: the
-            // halves' misses are 1 ulp where a tiny texel meets a large one)
-            m.open.insert("the corner of a filtered cube sample of other than 32-bit floats");
+    let weight = [(256 - wa) * (256 - wb), wa * (256 - wb), (256 - wa) * wb, wa * wb];
+    Ok(four(m, image, texels, weight))
+}
+
+/// Four texels (row by row) under weights in 65536ths. At a corner, where three faces meet, one is missing: a
+/// third of its weight goes to each of the others (21846/65536 to the one on the face, opposite the gap,
+/// 21845/65536 to each past an edge), each in a pass of its own, the two past the edges first; the ordinary
+/// pass comes last (builds\igpu-oracle\f7.py, f9.py, f11.py: 22,702 R32F, 2,509 R16F, 3,028 R8 and 3,029 R16
+/// lanes, none differs; the ordinary pass first misses 29).
+fn four(m: &mut Machine, image: &Image, texels: [Option<[u32; 4]>; 4], weight: [u64; 4]) -> [u32; 4] {
+    let mut groups: Vec<Vec<([u32; 4], u64)>> = Vec::new();
+    if let Some(gone) = texels.iter().position(Option::is_none) {
+        for (o, third) in [(gone ^ 1, 21845), (gone ^ 2, 21845), (3 - gone, 21846)] {
+            groups.push(vec![(texels[o].unwrap_or_default(), weight[gone] * third)]);
         }
-        let wc = weight[k] >> 16;
-        weight[k] = 0;
-        for (o, w) in weight.iter_mut().enumerate() {
-            if o != k {
-                *w += wc * if o == 3 - k { 21846 } else { 21845 };
-            }
-        }
+    }
+    groups.push(texels.iter().zip(weight).filter_map(|(t, w)| t.map(|t| (t, w << 16))).collect());
+    for g in &mut groups {
+        g.retain(|&(_, w)| w > 0);
     }
     let bits = image.format.bits;
     let small = bits.iter().all(|&b| b == 0 || (10..=16).contains(&b));
     if image.format.kind == Kind::Float && (small || bits.iter().all(|&b| b == 0 || b == 32)) {
-        return Ok(std::array::from_fn(|ch| {
-            let t: Vec<(u32, u64)> =
-                texels.iter().zip(weight).filter(|&(_, w)| w > 0).filter_map(|(t, w)| t.map(|t| (t[ch], w))).collect();
-            float_lanes(&t, small, 32, &[])
-        }));
+        return std::array::from_fn(|ch| {
+            let g: Vec<Vec<(u32, u64)>> = groups.iter().map(|g| g.iter().map(|&(t, w)| (t[ch], w)).collect()).collect();
+            float_lanes(&g, small, 32)
+        });
     }
     if image.format.kind == Kind::Unorm && matches!(bits[0], 8 | 16) && bits.iter().all(|&b| b == 0 || b == bits[0]) {
-        // whole numbers as in [`unorm_filter`], the weights in 2^-32 taken to 65536ths with its multiple of 8
-        // (8 x 2^16 here, a half to the even one)
         let full = f64::from((1u32 << bits[0]) - 1);
-        return Ok(std::array::from_fn(|ch| {
-            let s: u128 = texels
-                .iter()
-                .zip(weight)
-                .filter_map(|(t, w)| t.map(|t| u128::from(w) * (f64::from(f32::from_bits(t[ch])) * full).round() as u128))
-                .sum();
-            let (q, r) = (s >> 19, s & ((1 << 19) - 1));
-            let q = if r > 1 << 18 || (r == 1 << 18 && q & 1 == 1) { q + 1 } else { q };
-            unorm_filter((q << 3) as u64, bits[0])
-        }));
+        return std::array::from_fn(|ch| {
+            let sum = |g: &Vec<([u32; 4], u64)>| g.iter().map(|&(t, w)| w * (f64::from(f32::from_bits(t[ch])) * full).round() as u64).sum();
+            unorm_passes(&groups.iter().map(sum).collect::<Vec<_>>(), 32, bits[0])
+        });
     }
     let mut sum = [0f64; 4];
-    for (t, wt) in texels.iter().zip(weight) {
-        for (s, c) in sum.iter_mut().zip(t.unwrap_or_default()) {
-            *s += wt as f64 / 4_294_967_296.0 * f64::from(f32::from_bits(c));
+    for (t, w) in groups.into_iter().flatten() {
+        for (s, c) in sum.iter_mut().zip(t) {
+            *s += w as f64 / 4_294_967_296.0 * f64::from(f32::from_bits(c));
         }
     }
     m.open.insert("the last places of a filtered sample");
-    Ok(sum.map(|v| ((v + v * super::num::nudge() * f64::from(f32::EPSILON)) as f32).to_bits()))
+    sum.map(|v| ((v + v * super::num::nudge() * f64::from(f32::EPSILON)) as f32).to_bits())
 }
 
 #[test]
@@ -1055,19 +1060,43 @@ fn a_cube_filter_takes_the_next_faces_texels() {
 }
 
 /// The four texels a linear filter would take, one component of each: X is the lower left one
-/// (the next row), then against the clock.
-fn gather(m: &mut Machine, image: &Image, s: &Sampler, at: [f32; 3], by: [i64; 2], dmask: u8) -> R<[u32; 4]> {
-    if image.kind != Shape::D2 || !dmask.is_power_of_two() {
-        return Err("a gather other than of one component of a 2D image".to_owned());
+/// (the next row), then against the clock. With a compare value each texel's answer, 1 or 0.
+fn gather(m: &mut Machine, image: &Image, s: &Sampler, at: [f32; 3], by: [i64; 3], dmask: u8, compare: Option<f32>) -> R<[u32; 4]> {
+    let cube = image.kind == Shape::Cube;
+    if !(cube || matches!(image.kind, Shape::D2 | Shape::D2Array)) || !dmask.is_power_of_two() {
+        return Err("a gather other than of one component of a 2D or cube image".to_owned());
     }
     let k = dmask.trailing_zeros() as usize;
-    let low = [footprint(m, image, at, 0).0 + by[0], footprint(m, image, at, 1).0 + by[1]];
-    let mut out = [0; 4];
-    for (o, (dx, dy)) in out.iter_mut().zip([(0, 1), (1, 1), (1, 0), (0, 0)]) {
-        let p = [wrap(low[0] + dx, image.size[0], s.clamp[0])?, wrap(low[1] + dy, image.size[1], s.clamp[1])?, 0];
-        *o = image.sampled(m, s, p)?[k];
+    let (width, layer) = (i64::from(image.size[0]), if cube { cube_face(image, at[2]) } else { layer(image, at[2]) });
+    let low: [i64; 2] = if cube {
+        face_place(at, width).map(|x| filter_place(x).0)
+    } else {
+        [0, 1].map(|k| footprint(image, s, at, k).0 + by[k])
+    };
+    let mut texels = [None; 4];
+    for (t, (dx, dy)) in texels.iter_mut().zip([(0, 0), (1, 0), (0, 1), (1, 1)]) {
+        let p = if cube && s.no_cube_wrap {
+            [(low[0] + dx).clamp(0, width - 1), (low[1] + dy).clamp(0, width - 1), layer]
+        } else if cube {
+            match cube_neighbour(layer, low[0] + dx, low[1] + dy, width) {
+                Some(p) => p,
+                None => continue,
+            }
+        } else {
+            [wrap(low[0] + dx, image.size[0], s.clamp[0])?, wrap(low[1] + dy, image.size[1], s.clamp[1])?, layer]
+        };
+        *t = Some(match compare {
+            Some(v) => [(image.compared(m, s, p, v)? as f32).to_bits(); 4],
+            None => image.sampled(m, s, p)?,
+        });
     }
-    Ok(out)
+    // at a cube's corner the texel that is none is what a filter makes of the other three (chip: cg.py, cg2.py)
+    if let Some(gone) = texels.iter().position(Option::is_none) {
+        let mut weight = [0; 4];
+        weight[gone] = 1 << 16;
+        texels[gone] = Some(four(m, image, texels, weight));
+    }
+    Ok([2, 3, 1, 0].map(|t| texels[t].map_or(0, |t| t[k])))
 }
 
 #[test]

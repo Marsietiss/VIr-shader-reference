@@ -246,6 +246,19 @@ fn lanes(m: &mut Machine, w: &mut Wave, name: &str, v: &Valu) -> R<bool> {
                 put(w, b, lane, x);
             }
         }
+        "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32" => {
+            // both places moved: by M0 alike, or (`_2`, swaprel) each by its own part of M0
+            let m0 = index(w);
+            let (s, d) = if name == "v_movrelsd_b32" { (m0, m0) } else { (m0 & 0xff, m0 >> 16 & 0x3ff) };
+            let (from, to) = (vgpr(Some(v.src[0]))?.0 + s, vgpr(v.dst)?.0 + d);
+            for &lane in &on {
+                let (x, y) = (w.vreg(from)[lane], w.vreg(to)[lane]);
+                put(w, to, lane, x);
+                if name == "v_swaprel_b32" {
+                    put(w, from, lane, y);
+                }
+            }
+        }
         "v_movrels_b32" | "v_movreld_b32" => {
             let to = vgpr(v.dst)?.0;
             for &lane in &on {

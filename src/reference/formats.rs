@@ -89,7 +89,7 @@ impl Format {
                 let (x, y) = match sel {
                     [4, 5, 0, 1] => (0, 1),
                     [5, 4, 0, 1] => (1, 0),
-                    [4, ..] | [0, 0, 0, 4] => (0, 3),
+                    [4, ..] | [0, _, _, 4] => (0, 3),
                     _ => (3, 0),
                 };
                 ([Ok(x), Ok(y), Ok(0), Ok(0)], true)
@@ -98,6 +98,27 @@ impl Format {
             // (the second select tells whether the order is turned about)
             _ if sel[1] == 5 || sel[1] == 6 => (sel.map(of), true),
             _ => ([3, 2, 1, 0].map(|k| of(sel[k]).map(|r| 3 - r)), sel[1] != 7),
+        }
+    }
+    /// A component read into 16 bits. The chip: whole numbers are held at the half's ends, a float format's are
+    /// cut toward zero, the others go to the nearest, a scaled 65535 held at the largest half.
+    pub fn narrow(self, x: u32) -> u32 {
+        match self.kind {
+            Uint => x.min(0xffff),
+            Sint => (x as i32).clamp(i16::MIN.into(), i16::MAX.into()) as u32 & 0xffff,
+            Float => cut(x, F16),
+            _ => match round(value(x.into(), F32, false), F16, 0, false) as u32 {
+                h if h & 0x7fff == 0x7c00 => h - 1,
+                h => h,
+            },
+        }
+    }
+    /// A 16-bit component of a store as the 32-bit one [`Format::write`] takes.
+    pub fn widen(self, half: u32) -> u32 {
+        match self.kind {
+            Uint => half,
+            Sint => half as u16 as i16 as u32,
+            _ => round(value(half.into(), F16, false), F32, 0, false) as u32,
         }
     }
     /// The element's bytes with these components (the missing ones of the format are not read). How each is

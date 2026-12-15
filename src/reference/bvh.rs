@@ -1,66 +1,86 @@
 //! The ray-tracing node test: one ray against one node, `image_bvh_intersect_ray` and
 //! `image_bvh64_intersect_ray`.
 //!
-//! Written from the public descriptions of the instruction and its nodes, by another way than the
-//! translator's lowering (`emit/intersect.rs`, sheared singles): boxes and triangles are worked out in
-//! doubles, triangles by volumes. So the two agree where the ray clearly meets or misses, and
-//! what lies within a rounding of an edge, or what the descriptions leave open, is marked.
+//! What a chip of the console's family does (gfx1036, through `builds\igpu-oracle`: ry17.py, bx3.py, bx6.py), bit
+//! for bit: every step is a single cut toward zero. Public descriptions of the instruction say nothing of the
+//! roundings, of a miss's other words, of edges or of equal distances; that the console's chip does the same
+//! is likely and not proven. It is another way than the translator's lowering (`emit/intersect.rs`).
 //!
-//! What they leave open and a walk can show is the order of two boxes entered at one distance.
-//! [`other_order`] answers it the other way: a result that changes with it is not the model's to give.
+//! The order of two boxes entered at one distance is the one answer a walk can lean on without a fault of
+//! its own: [`other_order`] gives it the other way, so that such a result is seen.
 
 use super::run::{Machine, R, Wave};
 use super::vector::{put, vgpr};
 use crate::gfx10::{Fields, Operand};
 
 thread_local! {
-    static ANSWER: std::cell::Cell<Answer> = const { std::cell::Cell::new(Answer::First) };
+    static OTHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// What a node test answers where the descriptions leave it open.
-#[derive(Clone, Copy, PartialEq)]
-enum Answer {
-    /// Boxes by where their own planes are entered, behind the origin too; at one distance by slot.
-    First,
-    /// Boxes around the origin entered at 0; at one distance the last slot first.
-    Other,
-    /// Boxes around the origin entered at 0; at one distance by slot.
-    Clamped,
-}
-
-fn answering<T>(answer: Answer, f: impl FnOnce() -> T) -> T {
-    let was = ANSWER.replace(answer);
-    let out = f();
-    ANSWER.set(was);
-    out
-}
-
-/// Whether [`other_order`] runs: what else the descriptions leave open takes its second answer too.
+/// Whether [`other_order`] runs: what the descriptions leave open elsewhere takes its second answer too.
 pub(super) fn is_other() -> bool {
-    ANSWER.get() == Answer::Other
+    OTHER.get()
 }
 
-/// Runs `f` with boxes entered at one distance (or both from within) returned in the other order.
+/// Runs `f` with boxes entered at one distance returned in the other order.
 pub fn other_order<T>(f: impl FnOnce() -> T) -> T {
-    answering(Answer::Other, f)
-}
-
-/// Runs `f` with the boxes a ray begins in returned by slot, whichever it entered first.
-pub fn slot_order<T>(f: impl FnOnce() -> T) -> T {
-    answering(Answer::Clamped, f)
+    let was = OTHER.replace(true);
+    let out = f();
+    OTHER.set(was);
+    out
 }
 
 const NONE: u32 = u32::MAX;
 /// The node's vertices of triangles 0 to 3.
-const CORNERS: [[usize; 3]; 4] = [[0, 1, 2], [1, 3, 2], [2, 3, 4], [2, 4, 0]];
+const CORNERS: [[u64; 3]; 4] = [[0, 1, 2], [1, 3, 2], [2, 3, 4], [2, 4, 0]];
 
-type V3 = [f64; 3];
+type V3 = [f32; 3];
 
 struct Ray {
-    extent: f64,
+    extent: f32,
     origin: V3,
     direction: V3,
     inverse: V3,
+}
+
+impl Ray {
+    /// A ray that is no ray meets nothing.
+    fn bad(&self) -> bool {
+        self.extent.is_nan() || self.origin.iter().any(|x| !x.is_finite()) || self.direction.iter().chain(&self.inverse).any(|x| x.is_nan())
+    }
+}
+
+/// `x` as a single, cut toward zero: past the largest one that one, under the least normal one 0.
+fn cut(x: f64) -> f32 {
+    let r = x as f32;
+    let r = if f64::from(r).abs() > x.abs() { f32::from_bits(r.to_bits() - 1) } else { r };
+    flushed(r)
+}
+
+fn flushed(x: f32) -> f32 {
+    if x.abs() < f32::MIN_POSITIVE { 0.0 } else { x }
+}
+
+fn mul(a: f32, b: f32) -> f32 {
+    cut(f64::from(a) * f64::from(b))
+}
+
+fn add(a: f32, b: f32) -> f32 {
+    let (a, b) = (f64::from(a), f64::from(b));
+    let s = a + b;
+    // (what the double could not hold: where it leans toward zero, the sum is cut from just under `s`)
+    let t = s - a;
+    let rest = (a - (s - t)) + (b - t);
+    cut(if s.is_finite() && rest != 0.0 && (rest > 0.0) != (s > 0.0) { f64::from_bits(s.to_bits() - 1) } else { s })
+}
+
+fn sub(a: f32, b: f32) -> f32 {
+    add(a, -b)
+}
+
+/// -1, 0 or 1; a NaN is 0.
+fn sign(x: f32) -> i32 {
+    i32::from(x > 0.0) - i32::from(x < 0.0)
 }
 
 /// Adds a line to the file `LARP_REFERENCE_RAYS` names, if it names one.
@@ -84,9 +104,8 @@ pub(super) fn intersect(m: &mut Machine, w: &mut Wave, name: &str, fields: &Fiel
     if d[3] >> 28 != 8 {
         return Err(format!("a structure descriptor of type {}", d[3] >> 28));
     }
-    if d[3] >> 24 & 1 == 0 {
-        return Err("a structure that returns triangle numbers".to_owned());
-    }
+    // (clear: a triangle's number and whether it is met, in place of its weights)
+    let weights = d[3] >> 24 & 1 == 1;
     let base = (u64::from(d[0]) | u64::from(d[1] & 0xff) << 32) << 8;
     let (grow, sort) = (d[1] >> 23 & 0xff, d[1] >> 31 == 1);
     // (nodes of 64 bytes, less one)
@@ -104,26 +123,18 @@ pub(super) fn intersect(m: &mut Machine, w: &mut Wave, name: &str, fields: &Fiel
     let mut out = Vec::with_capacity(on.len());
     for &l in &on {
         let x = |k: usize| w.vreg(regs[k])[l];
-        let f = |k: usize| f64::from(f32::from_bits(x(k + 1 + wide)));
+        let f = |k: usize| flushed(f32::from_bits(x(k + 1 + wide)));
         let pointer = u64::from(x(0)) | if wide == 1 { u64::from(x(1)) << 32 } else { 0 };
         let three = |k: usize| [f(k), f(k + 1), f(k + 2)];
         let ray = Ray { extent: f(0), origin: three(1), direction: three(4), inverse: three(7) };
-        if pointer >> 3 > last {
-            return Err(format!("a node past the structure's end: {pointer:#x}"));
-        }
-        let node = base + (pointer >> 3 << 6);
+        // (a node past the structure's end reads as all ones)
+        let node = (pointer >> 3 <= last).then(|| base + (pointer >> 3 << 6));
         out.push((
             l,
             match pointer & 7 {
-                k @ 0..=3 => triangle(m, node, k as usize, &ray)?,
-                4 => boxes(m, node, true, &ray, grow, sort)?,
-                5 => boxes(m, node, false, &ray, grow, sort)?,
-                // (a walk tests every lane's node and drops what an instance's gives: two answers, so that a
-                // result that leans on one is seen)
-                _ => {
-                    m.open.insert("what the test of a node that is no box and no triangle gives");
-                    [if ANSWER.get() == Answer::Other { 0x7FC0_1234 } else { 0x0000_5A5A }; 4]
-                }
+                k @ 0..=3 => triangle(m, node, k, &ray, weights)?,
+                k @ 4..=5 if node.is_some() => boxes(m, node.unwrap_or(0), k == 4, &ray, grow, sort)?,
+                _ => [NONE; 4],
             },
         ));
     }
@@ -142,79 +153,44 @@ pub(super) fn intersect(m: &mut Machine, w: &mut Wave, name: &str, fields: &Fiel
     Ok(())
 }
 
-/// `LARP_REF_BOX=console`: the box test as the console's own node test has it, in place of the
-/// answers above (read once).
-fn console_rule() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_REF_BOX").is_ok_and(|v| v == "console"))
-}
-
-/// The console's box test, in singles: a box turned inside out on an axis is missed; each axis
-/// with a direction of 0 holds the origin between its faces or misses; the others narrow
-/// [0, extent] by the entry and exit of their slab (minimum and maximum as "the second if it is
-/// less / greater, else the first"), and a box is missed as soon as its exit lies before its entry.
-/// A box is met where that entry lies within the extent: its pointer stays, the others become
-/// "none" (a slot without a child is tested like the others). Sorted by five exchanges,
-/// (0,2) (1,3) (0,1) (2,3) (1,2), each only where the first entry is greater. Boxes of halves are
-/// held within the largest single.
-fn console_boxes(m: &mut Machine, node: u64, halves: bool, ray: &Ray, grow: u32, sort: bool) -> R<[u32; 4]> {
-    let s = |x: f64| x as f32;
-    let (extent, origin, direction, inverse) = (s(ray.extent), ray.origin.map(s), ray.direction.map(s), ray.inverse.map(s));
-    let less = |a: f32, b: f32| if b < a { b } else { a };
-    let more = |a: f32, b: f32| if a < b { b } else { a };
-    if grow != 0 {
-        m.open.insert("boxes widened by the structure's descriptor");
-    }
-    let miss = f32::INFINITY;
-    let (mut at, mut to) = ([miss; 4], [NONE; 4]);
-    for c in 0..4u64 {
-        to[c as usize] = m.mem.read(node + 4 * c, 4)?;
+/// The four boxes of a node: a box is met where the ray enters it no later than it leaves it, the exit moved
+/// `grow` singles further, and no later than the extent. An axis on which the ray's distances are no
+/// numbers bounds nothing; a box with three such axes is missed. Sorted by five exchanges, each only
+/// where the first entry is the greater; a slot without a child counts as missed.
+fn boxes(m: &mut Machine, node: u64, halves: bool, ray: &Ray, grow: u32, sort: bool) -> R<[u32; 4]> {
+    let (mut at, mut to) = ([f32::INFINITY; 4], [NONE; 4]);
+    for c in 0..4usize {
+        let child = m.mem.read(node + 4 * c as u64, 4)?;
         let mut b = [0f32; 6];
-        for (k, b) in (0u64..).zip(&mut b) {
+        for (k, b) in b.iter_mut().enumerate() {
             *b = if halves {
-                let h = m.mem.read(node + 16 + 12 * c + 2 * k, 2)?;
-                match super::num::value(h.into(), super::num::F16, false) {
-                    super::num::Num::Nan(_) => {
-                        m.open.insert("a box of halves with a NaN");
-                        f32::NAN
-                    }
-                    x => f32::from_bits(super::num::round(x, super::num::F32, 0, false) as u32).clamp(-f32::MAX, f32::MAX),
+                match super::num::value(m.mem.read(node + (16 + 12 * c + 2 * k) as u64, 2)?.into(), super::num::F16, false) {
+                    super::num::Num::Nan(_) => f32::NAN,
+                    x => f32::from_bits(super::num::round(x, super::num::F32, 0, false) as u32),
                 }
             } else {
-                f32::from_bits(m.mem.read(node + 16 + 24 * c + 4 * k, 4)?)
+                flushed(f32::from_bits(m.mem.read(node + (16 + 24 * c + 4 * k) as u64, 4)?))
             };
         }
-        at[c as usize] = 'test: {
-            if (0..3).any(|a| b[a] > b[a + 3]) {
-                break 'test miss;
-            }
-            let (mut near, mut far) = (0f32, extent);
-            for a in 0..3 {
-                if direction[a] == 0.0 {
-                    if origin[a] < b[a] || origin[a] > b[a + 3] {
-                        break 'test miss;
-                    }
-                } else {
-                    let (p, q) = ((b[a] - origin[a]) * inverse[a], (b[a + 3] - origin[a]) * inverse[a]);
-                    if p.is_nan() || q.is_nan() {
-                        m.open.insert("a ray in the plane of a box's face");
-                    }
-                    near = more(near, less(p, q));
-                    far = less(far, more(p, q));
-                    if far < near {
-                        break 'test miss;
-                    }
-                }
-            }
-            near
-        };
-        if !(at[c as usize] <= extent) {
-            to[c as usize] = NONE;
+        // (`max` and `min` pass over a NaN)
+        let (mut near, mut far) = (f32::NAN, f32::NAN);
+        for a in 0..3 {
+            let by = |face: f32| mul(sub(face, ray.origin[a]), ray.inverse[a]);
+            let (p, q) = (by(b[a]), by(b[a + 3]));
+            let (enter, leave) = if ray.inverse[a] < 0.0 { (q, p) } else { (p, q) };
+            (near, far) = (near.max(enter), far.min(leave));
+        }
+        let near = if near < 0.0 { 0.0 } else { near };
+        if far >= 0.0 {
+            far = f32::from_bits((far.abs().to_bits() + grow).min(f32::INFINITY.to_bits()));
+        }
+        if near <= far && near <= ray.extent && !ray.bad() && child != NONE {
+            (at[c], to[c]) = (near, child);
         }
     }
     if sort {
         for (a, b) in [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] {
-            if at[a] > at[b] {
+            if at[a] > at[b] || is_other() && at[a] == at[b] && at[a] < f32::INFINITY {
                 at.swap(a, b);
                 to.swap(a, b);
             }
@@ -223,141 +199,53 @@ fn console_boxes(m: &mut Machine, node: u64, halves: bool, ray: &Ray, grow: u32,
     Ok(to)
 }
 
-fn boxes(m: &mut Machine, node: u64, halves: bool, ray: &Ray, grow: u32, sort: bool) -> R<[u32; 4]> {
-    if console_rule() {
-        return console_boxes(m, node, halves, ray, grow, sort);
+/// Triangle `k` of a node: distance, denominator and the two weights the node names (a miss: an infinity of the
+/// denominator's sign in place of the distance), or with `weights` off its number and whether it is met.
+/// The extent plays no part.
+fn triangle(m: &mut Machine, node: Option<u64>, k: u64, ray: &Ray, weights: bool) -> R<[u32; 4]> {
+    let (inf, one) = (f32::INFINITY.to_bits(), 1f32.to_bits());
+    let Some(node) = node else { return Ok([inf, one, if weights { 0 } else { NONE }, 0]) };
+    let ids = m.mem.read(node + 60, 4)?;
+    let number = ids.wrapping_add(k as u32);
+    if ray.bad() {
+        return Ok([inf, one, if weights { 0 } else { NONE }, 0]);
     }
-    let other = ANSWER.get() == Answer::Other;
-    let mut met: Vec<(f64, u32)> = Vec::new();
-    let mut own = [NONE; 4];
-    for c in 0..4u64 {
-        let child = m.mem.read(node + 4 * c, 4)?;
-        let mut b = [0f64; 6];
-        for (k, b) in (0u64..).zip(&mut b) {
-            *b = if halves {
-                let h = m.mem.read(node + 16 + 12 * c + 2 * k, 2)?;
-                match super::num::value(h.into(), super::num::F16, false) {
-                    super::num::Num::Nan(_) => f64::NAN,
-                    x => f64::from(f32::from_bits(super::num::round(x, super::num::F32, 0, false) as u32)),
-                }
-            } else {
-                f64::from(f32::from_bits(m.mem.read(node + 16 + 24 * c + 4 * k, 4)?))
-            };
+    let d = ray.direction;
+    // (the first of the direction's largest parts)
+    let z = (0..3).fold(0, |z, a| if d[a].abs() > d[z].abs() { a } else { z });
+    let (x, y) = ((z + 1) % 3, (z + 2) % 3);
+    // The corners from the origin, and moved along the ray into the plane through it.
+    let (mut far, mut p) = ([0f32; 3], [[0f32; 2]; 3]);
+    for c in 0..3 {
+        let mut v = [0f32; 3];
+        for (a, v) in v.iter_mut().enumerate() {
+            let at = node + 12 * CORNERS[k as usize][c] + 4 * a as u64;
+            *v = sub(flushed(f32::from_bits(m.mem.read(at, 4)?)), ray.origin[a]);
         }
-        // (unsorted, a slot without a child answers "none" whether its box is hit or not)
-        if b[0].is_nan() || child == NONE && !sort {
-            continue;
-        }
-        if b.iter().any(|v| v.is_nan()) || (0..3).any(|a| b[a] > b[a + 3]) {
-            m.open.insert("a box turned inside out, or with a NaN past its first number");
-            // (the other answer: each axis between its two faces, whichever comes first)
-            if !other {
-                continue;
-            }
-        }
-        let (mut enter, mut leave) = (f64::NEG_INFINITY, f64::INFINITY);
-        for a in 0..3 {
-            let (p, q) = ((b[a] - ray.origin[a]) * ray.inverse[a], (b[a + 3] - ray.origin[a]) * ray.inverse[a]);
-            if p.is_nan() || q.is_nan() {
-                m.open.insert("a ray in the plane of a box's face");
-            }
-            // (a NaN bounds nothing)
-            let (near, far) = if p.is_nan() || q.is_nan() { (f64::NEG_INFINITY, f64::INFINITY) } else { (p.min(q), p.max(q)) };
-            (enter, leave) = (enter.max(near), leave.min(far));
-        }
-        // The descriptor may widen boxes by units in the last place of their far side.
-        let slack = leave.abs() * f64::from(grow + 4) * 2f64.powi(-23);
-        let by = leave - enter.max(0.0);
-        if by.abs() <= slack && by != 0.0 {
-            m.open.insert("a ray within a rounding of a box's edge");
-        }
-        if (enter - ray.extent).abs() <= enter.abs() * 2f64.powi(-22) {
-            m.open.insert("a box entered at the ray's extent");
-        }
-        if by >= -slack && leave >= 0.0 && enter < ray.extent {
-            if child == NONE {
-                // (the other answer: "none" among the hits, at its distance)
-                m.open.insert("a hit box without a child");
-                if !other {
-                    continue;
-                }
-            }
-            met.push((enter, child));
-            own[c as usize] = child;
-        }
+        far[c] = v[z];
+        p[c] = [x, y].map(|a| sub(mul(v[a], d[z]), mul(d[a], v[z])));
     }
-    // (unsorted, a box's result stays in its own place, a miss between two hits too)
-    if !sort {
-        return Ok(own);
+    let cross = |a: usize, b: usize| sub(mul(p[a][0], p[b][1]), mul(p[a][1], p[b][0]));
+    let u = [cross(2, 1), cross(0, 2), cross(1, 0)];
+    let w = u.map(|u| mul(u, d[z]));
+    let sum = |v: [f32; 3]| add(add(v[0], v[1]), v[2]);
+    let den = sum(w);
+    let t = sum([0, 1, 2].map(|c| mul(u[c], far[c])));
+    let side = sign(den);
+    // A weight of 0 is the ray through an edge: it is the triangle's if the edge's first corner lies on the
+    // negative side (by y, then by x), or at 0 and the second on the positive one.
+    let turn = side * sign(d[z]);
+    let half = p.map(|p| if p[1] != 0.0 { sign(p[1]) * turn * sign(d[z]) } else { sign(p[0]) * turn });
+    let edges = (0..3).all(|c| u[c] != 0.0 || { let (a, b) = (half[(c + 1) % 3], half[(c + 2) % 3]); a < 0 || a == 0 && b > 0 });
+    let one_side = !(u.iter().any(|&u| u > 0.0) && u.iter().any(|&u| u < 0.0)) && !u.iter().any(|u| u.is_nan());
+    let met = side != 0 && !t.is_nan() && one_side && sign(t) * side >= 0 && edges;
+    // (a name of 3 gives the first corner's weight)
+    let named = |n: u32| w[if n & 3 == 3 { 0 } else { n as usize & 3 }];
+    let word = |x: f32| if x.is_nan() { 0xffc0_0000 } else if x == 0.0 { 0 } else { x.to_bits() };
+    if !weights {
+        return Ok(if met { [word(t), word(den), number, 1] } else { [inf, one, number, 0] });
     }
-    if met.iter().enumerate().any(|(i, a)| met[..i].iter().any(|b| a.0 == b.0 || a.0 < 0.0 && b.0 < 0.0)) {
-        m.open.insert("which of two boxes entered at one distance, or from within both, comes first");
-    }
-    if other {
-        met.reverse();
-    }
-    if ANSWER.get() != Answer::First {
-        met.iter_mut().for_each(|b| b.0 = b.0.max(0.0));
-    }
-    met.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut out = [NONE; 4];
-    for (o, b) in out.iter_mut().zip(met) {
-        *o = b.1;
-    }
-    Ok(out)
-}
-
-fn triangle(m: &mut Machine, node: u64, k: usize, ray: &Ray) -> R<[u32; 4]> {
-    let ids = m.mem.read(node + 60, 4)? >> (8 * k);
-    // Which corner the first weight belongs to, which the second, and the one left.
-    let (i, j) = ((ids & 3) as usize, (ids >> 2 & 3) as usize);
-    if i == j || i == 3 || j == 3 {
-        return Err(format!("a triangle whose weights name corners {i} and {j}"));
-    }
-    let mut p = [[0f64; 3]; 3];
-    for (p, c) in p.iter_mut().zip([3 - i - j, i, j]) {
-        for (x, v) in p.iter_mut().enumerate() {
-            let at = node + 12 * CORNERS[k][c] as u64 + 4 * x as u64;
-            *v = f64::from(f32::from_bits(m.mem.read(at, 4)?)) - ray.origin[x];
-        }
-    }
-    let miss = [f32::INFINITY.to_bits(), 1f32.to_bits(), 0, 0];
-    let cross = |a: V3, b: V3| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-    let dot = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let size = |a: V3| dot(a, a).sqrt();
-    let [a, b, c] = p;
-    // Volumes of the ray's direction with the far edges: positive all three for a triangle that
-    // runs clockwise seen from the origin, in coordinates of the left hand.
-    let volume = |q: V3, r: V3| {
-        let n = cross(q, r);
-        (dot(ray.direction, n), size(ray.direction) * size(q) * size(r) * 2f64.powi(-20))
-    };
-    let v = [volume(c, b), volume(a, c), volume(b, a)];
-    if v.iter().any(|v| v.0.is_nan()) {
-        return Ok(miss);
-    }
-    if v.iter().any(|v| v.0.abs() <= v.1) {
-        m.open.insert("a ray within a rounding of a triangle's edge");
-    }
-    let ahead = v.iter().all(|v| v.0 >= 0.0);
-    let behind = v.iter().all(|v| v.0 <= 0.0);
-    let whole = v[0].0 + v[1].0 + v[2].0;
-    if !(ahead || behind) || whole == 0.0 {
-        return Ok(miss);
-    }
-    let t = v[0].0 * dot(a, ray.direction) + v[1].0 * dot(b, ray.direction) + v[2].0 * dot(c, ray.direction);
-    let t = t / dot(ray.direction, ray.direction);
-    if t != 0.0 && (t > 0.0) != (whole > 0.0) {
-        m.open.insert("what a triangle behind the ray's origin returns");
-    }
-    // (only the quotients and the sign are described; the scale is the direction's largest part)
-    m.open.insert("the scale of a triangle's denominator");
-    let scale = ray.direction.iter().fold(0f64, |m, x| m.max(x.abs()));
-    // The side is the stored corners' order, whichever of them the weights are asked for.
-    let turned = j != (i + 1) % 3;
-    if turned {
-        m.open.insert("the side of a triangle whose weights are named against its corners' order");
-    }
-    let scale = if turned { -scale } else { scale };
-    Ok([t, whole, v[1].0, v[2].0].map(|x| ((x / scale) as f32).to_bits()))
+    let no = if den.is_nan() || den < 0.0 { f32::NEG_INFINITY } else { f32::INFINITY };
+    let ids = ids >> (8 * k);
+    Ok([if met { t } else { no }, den, named(ids), named(ids >> 2)].map(word))
 }

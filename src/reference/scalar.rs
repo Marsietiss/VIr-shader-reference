@@ -62,6 +62,27 @@ pub(super) fn alu(w: &mut Wave, name: &str, dst: Option<Operand>, src: &[Operand
         w.scc = a >> at & 1 == u64::from(bit.starts_with('1'));
         return Ok(());
     }
+    if let Some(kind) = name.strip_prefix("s_movrel") {
+        // M0 is added to the number of the source, the destination or both (`_2`: each its own part)
+        let m0 = w.s[M0];
+        let (s, d) = match kind.rsplit_once('_').map_or("", |k| k.0) {
+            "s" => (m0, 0),
+            "d" => (0, m0),
+            "sd_2" => (m0 & 0xff, m0 >> 16 & 0x3ff),
+            _ => return Err("not in the reference".to_owned()),
+        };
+        let at = |op: Operand, by: u32| match op {
+            Operand::Scalar { code, dwords } if u32::from(code) < 106 && by < 106 && u32::from(code) + by < 106 => {
+                // a pair starts at an even register, whatever M0 says (chip, gfx1036)
+                let code = code + by as u8;
+                Ok(Operand::Scalar { code: if dwords == 2 { code & !1 } else { code }, dwords })
+            }
+            op => Err(format!("a relative move of {op:?} by {by}")),
+        };
+        let v = w.scalar(&at(src[0], s)?, false)?;
+        let to = at(dst.ok_or("a destination")?, d)?;
+        return w.set_op(Some(to), v);
+    }
     let a = get(w, 0)?;
     let bits = if matches!(src[0], Operand::Scalar { dwords: 2, .. }) || name.ends_with("64") { 64 } else { 32 };
     let one = |w: &mut Wave, v: u64| w.set_op(dst, v & all);
@@ -83,8 +104,19 @@ pub(super) fn alu(w: &mut Wave, name: &str, dst: Option<Operand>, src: &[Operand
             "s_brev_b32" => ((a as u32).reverse_bits().into(), None),
             "s_brev_b64" => (a.reverse_bits(), None),
             "s_bcnt1_i32_b32" | "s_bcnt1_i32_b64" => (a.count_ones().into(), Some(a != 0)),
-            "s_bcnt0_i32_b32" => (u64::from(32 - a.count_ones()), Some(a.count_ones() != 32)),
+            "s_bcnt0_i32_b32" | "s_bcnt0_i32_b64" => {
+                let n = bits - u64::from(a.count_ones());
+                (n, Some(n != 0))
+            }
             "s_ff1_i32_b32" | "s_ff1_i32_b64" => (if a == 0 { all } else { a.trailing_zeros().into() }, None),
+            "s_ff0_i32_b32" | "s_ff0_i32_b64" => {
+                let n = u64::from((!a).trailing_zeros());
+                (if n >= bits { all } else { n }, None)
+            }
+            "s_flbit_i32_i64" => {
+                let n = (a ^ (a as i64 >> 63) as u64).leading_zeros();
+                (if n == 64 { all } else { n.into() }, None)
+            }
             "s_flbit_i32_b32" => (if a == 0 { all } else { (a as u32).leading_zeros().into() }, None),
             "s_flbit_i32_b64" => (if a == 0 { all } else { a.leading_zeros().into() }, None),
             "s_flbit_i32" => {
@@ -92,16 +124,17 @@ pub(super) fn alu(w: &mut Wave, name: &str, dst: Option<Operand>, src: &[Operand
                 let n = (x ^ (x as i32 >> 31) as u32).leading_zeros();
                 (if n == 32 { all } else { n.into() }, None)
             }
-            "s_sext_i32_i8" => (a as i8 as u32 as u64, Some(a as i8 != 0)),
-            "s_sext_i32_i16" => (a as i16 as u32 as u64, Some(a as i16 != 0)),
+            // SCC stays (chip, gfx1036)
+            "s_sext_i32_i8" => (a as i8 as u32 as u64, None),
+            "s_sext_i32_i16" => (a as i16 as u32 as u64, None),
             "s_abs_i32" => {
                 let r = (a as i32).unsigned_abs();
                 (r.into(), Some(r != 0))
             }
-            "s_bitset0_b32" | "s_bitset1_b32" => {
+            "s_bitset0_b32" | "s_bitset1_b32" | "s_bitset0_b64" | "s_bitset1_b64" => {
                 let Some(d) = dst else { return Err("a destination".to_owned()) };
-                let (old, bit) = (w.scalar(&d, false)?, 1u64 << (a & 31));
-                (if name.contains('1') { old | bit } else { old & !bit }, None)
+                let (old, bit) = (w.scalar(&d, false)?, 1u64 << (a & if wide { 63 } else { 31 }));
+                (if name.contains("set1") { old | bit } else { old & !bit }, None)
             }
             "s_bitreplicate_b64_b32" => {
                 ((0..32).filter(|i| a >> i & 1 == 1).fold(0u64, |r, i| r | 3 << (2 * i)), None)
@@ -149,10 +182,12 @@ pub(super) fn alu(w: &mut Wave, name: &str, dst: Option<Operand>, src: &[Operand
         "s_mul_hi_u32" => ((a * b) >> 32, None),
         "s_mul_hi_i32" => ((i64::from(i) * i64::from(j)) as u64 >> 32, None),
         "s_bfe_u32" | "s_bfe_i32" | "s_bfe_u64" | "s_bfe_i64" => {
-            // (offset in the low bits of the second source, width in its bits 16 to 22)
+            // (offset in the low bits of the second source, width in its bits 16 to 22; a signed
+            // field that runs past the top ends there, with the top bit as its sign: chip, gfx1036)
             let (at, n) = (b & (bits - 1), b >> 16 & 127);
+            let n = n.min(bits - at);
             let field = a >> at & if n >= 64 { u64::MAX } else { (1 << n) - 1 };
-            let signed = name.contains("_i") && n > 0 && n < bits;
+            let signed = name.contains("_i") && n > 0 && n < 64;
             let r = if signed && field >> (n - 1) & 1 == 1 { field | u64::MAX << n } else { field };
             logic(r)
         }
@@ -240,6 +275,15 @@ fn with_constant(w: &mut Wave, name: &str, dst: Option<Operand>, src: &[Operand]
                 _ => Err(format!("hardware register {id}")),
             }
         }
+        "s_getreg_b32" => {
+            let (id, at, n) = (imm & 63, imm >> 6 & 31, (imm >> 11) + 1);
+            let v = match id {
+                1 => u64::from(w.mode),
+                _ => return Err(format!("hardware register {id}")),
+            };
+            w.set_op(dst, v >> at & ((1 << n) - 1))
+        }
+        "s_version" => Ok(()),
         "s_waitcnt_vscnt" | "s_waitcnt_vmcnt" | "s_waitcnt_expcnt" | "s_waitcnt_lgkmcnt" => Ok(()),
         _ => Err("not in the reference".to_owned()),
     }
