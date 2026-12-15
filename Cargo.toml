@@ -1,0 +1,16 @@
+[package]
+name = "vir-shader-reference"
+description = "Runs RDNA 2 compute and graphics shader machine code on the CPU, checked against a real chip."
+version = "0.1.0"
+edition = "2024"
+license = "MIT AND GPL-3.0-or-later"
+
+[[bin]]
+name = "vir-ref"
+path = "src/main.rs"
+
+[dependencies]
+thiserror = "2"
+
+[profile.test]
+opt-level = 2
