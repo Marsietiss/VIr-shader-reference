@@ -26,27 +26,29 @@ the whole case count as "differs", and the inputs are chosen to be nasty.
 
 | Cases | Same | Differ | Refused | Of |
 |---|---|---|---|---|
-| `cases/basic`: first sweep of arithmetic, buffers, images | 261 | 15 | 0 | 276 |
-| `cases/img`: filtering, blends, sample places, channel selects | 149 | 16 | 0 | 165 |
-| `cases/cmp`: `image_sample_c_lz` | 73 | 1 | 0 | 74 |
-| `cases/cube`: cube images, faces, edges and corners | 18 | 12 | 0 | 30 |
+| `cases/basic`: first sweep of arithmetic, buffers, images | 276 | 0 | 0 | 276 |
+| `cases/img`: filtering, blends, sample places, channel selects | 165 | 0 | 0 | 165 |
+| `cases/cmp`: `image_sample_c_lz` | 74 | 0 | 0 | 74 |
+| `cases/cube`: cube images, faces, edges and corners | 23 | 7 | 0 | 30 |
 | `cases/atomics`: image atomics within one wave | 40 | 0 | 0 | 40 |
-| `ops` (release download): every vector operation, with modifiers | 1013 | 33 | 10 | 1056 |
+| `cases/nan`: NaN and denormal point samples of small floats | 14 | 0 | 0 | 14 |
+| `ops` (release download): every vector operation, with modifiers | 1056 | 0 | 0 | 1056 |
 | `memory` (release download): buffers, atomics, group memory | 1456 | 0 | 0 | 1456 |
 
 Known gaps, all being worked on:
 
-- **Last digits** of `v_rcp`, `v_rsq`, `v_sqrt`, `v_log`, `v_exp`, `v_sin`, `v_cos` in 32 bits, and
-  of `v_sin_f16`: the model gives the exactly rounded value, the chip sometimes a neighbour.
-- **Small-float formats** (R11G11B10F and similar): NaN reads and filtering.
-- **Not there yet**: 3-D image filters, filtered half and unorm cube images, the RG32F compare,
-  tiled, mipped and compressed images, `v_rcp_f64`, `v_rsq_f64`, `v_sqrt_f64`,
-  `v_trig_preop_f64`.
+- **Cube images**: the filtered corners of R16F and R8 cube images (the 7 cases that differ) have a
+  closest fit, not the chip's exact rule yet.
+- **3-D image filters**: the slices are joined with a closest fit (220,729 of 221,880 chip values).
+- **Not there yet**: ray instructions, tiled, mipped and compressed images.
 
 What the chip does and the model now does too: the sample place snapped to 1/256 of a texel (ties
 to even), point samples at a texel's edge, missing channels read as channel k mod n, the exact
 rounding of unorm, half and float blends (with NaN, infinity and denormal rules),
-`image_sample_c_lz`, cube faces, edges and the corner texel, and image atomics within a wave.
+`image_sample_c_lz`, cube faces, edges and the corner texel, image atomics within a wave, NaN and
+denormal point samples, and `v_rcp`, `v_rsq`, `v_sqrt`, `v_exp`, `v_log`, `v_sin`, `v_cos` in 16, 32
+and 64 bits plus `v_trig_preop_f64`, bit for bit: one formula and a table row per input segment
+(`src/reference/table.rs`).
 
 The chip here is a close relative of other RDNA 2 parts, not each of them. A match is strong
 evidence for them, not proof.

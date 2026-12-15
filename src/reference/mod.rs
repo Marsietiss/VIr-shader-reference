@@ -24,6 +24,7 @@ mod run;
 mod scalar;
 mod share;
 mod stage;
+mod table;
 mod vector;
 
 pub use image::{Wanted, asked, mistaken, unmade};

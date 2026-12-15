@@ -3,6 +3,7 @@
 use super::num::{self, F16, F32, F64, Fmt, Num, Whole, add, int, integral, mul, neg, round, to_int, value};
 use super::run::{EXEC, Machine, VCC, R, Wave, inline_f32};
 use super::scalar::{compare, index};
+use super::table;
 use crate::gfx10::{Dpp, Encoding, Instruction, Operand, Valu};
 
 /// How an operand is read: its width, and which constants and modifiers it takes.
@@ -633,14 +634,15 @@ fn op(m: &mut Machine, mode: u32, name: &str, s: [u64; 3], acc: u64, lane: usize
             };
             return Ok((Out::Kept(float_op(m, mode, name, f, v, int(0))?, f), false));
         }
-        // (the unit for roots, logarithms and turns; its doubles have other tables)
-        "v_rcp_f64" | "v_rsq_f64" | "v_sqrt_f64" | "v_trig_preop_f64" => return Err("not in the reference: a double's table".to_owned()),
+        "v_trig_preop_f64" => return Ok((Out::Float(table::preop(a, y), F64), false)),
+        // (the unit for roots, logarithms and turns)
+        "v_rcp_f64" | "v_rsq_f64" | "v_sqrt_f64" => return Ok((Out::Table(table(&name[2..name.len() - 4], double_of(a), F64), F64), false)),
         "v_rcp_f32" | "v_rcp_iflag_f32" | "v_rsq_f32" | "v_sqrt_f32" | "v_exp_f32" | "v_log_f32" | "v_sin_f32" | "v_cos_f32" => {
-            let y = table(m, &name[2..name.len() - 4], value(a & 0xffff_ffff, F32, true));
+            let y = table(&name[2..name.len() - 4], value(a & 0xffff_ffff, F32, true), F32);
             return Ok((Out::Table(y, F32), false));
         }
         "v_rcp_f16" | "v_rsq_f16" | "v_sqrt_f16" | "v_exp_f16" | "v_log_f16" | "v_sin_f16" | "v_cos_f16" => {
-            let y = table(m, &name[2..name.len() - 4], half(a));
+            let y = table(&name[2..name.len() - 4], half(a), F16);
             return Ok((Out::Table(y, F16), false));
         }
         "v_dot2c_f32_f16" => return f32_out(dot2(a, b, single(acc), rules(mode, F16).1)),
@@ -911,20 +913,36 @@ fn float_op(m: &mut Machine, mode: u32, name: &str, f: Fmt, v: [Num; 3], acc: Nu
 }
 
 /// One of the functions the hardware has tables for.
-fn table(m: &mut Machine, stem: &str, a: Num) -> Num {
-    let (y, exact) = inexact(stem, a);
-    if exact {
-        return y;
-    }
-    m.open.insert(match stem {
-        "rcp" | "rcp_iflag" => "the last place of v_rcp",
-        "rsq" => "the last place of v_rsq",
-        "sqrt" => "the last place of v_sqrt",
-        "exp" => "the last place of v_exp",
-        "log" => "the last place of v_log",
-        _ => "the last places of v_sin and v_cos",
-    });
-    moved(y, matches!(stem, "sin" | "cos" | "log"))
+fn table(stem: &str, a: Num, f: Fmt) -> Num {
+    use table::Root;
+    let root = match stem {
+        "rcp" | "rcp_iflag" => Some(Root::Rcp),
+        "rsq" => Some(Root::Rsq),
+        "sqrt" => Some(Root::Sqrt),
+        _ => None,
+    };
+    let turns = matches!(stem, "sin" | "cos");
+    let y = match a {
+        Num::Fin { neg, m, e } if m != 0 => {
+            if neg && matches!(stem, "rsq" | "sqrt" | "log") {
+                return num::MADE;
+            }
+            match (root, stem) {
+                // (a half's is the true value rounded once, but for the turns)
+                _ if f == F16 && !turns => inexact(stem, a),
+                (Some(op), _) if f == F64 => return table::root64(op, neg, m, e),
+                (Some(op), _) => table::root32(op, neg, m, e),
+                (_, "exp") => table::exp32(neg, m, e),
+                (_, "log") => table::log32(m, e),
+                _ => match table::turn(stem == "cos", neg, m, e) {
+                    (y, true) if f == F32 => table::cut(y),
+                    (y, _) => y,
+                },
+            }
+        }
+        _ => return inexact(stem, a),
+    };
+    moved(y, turns || stem == "log")
 }
 
 /// The first step of a division: `s0` (the divisor `b` or the dividend `c`) scaled so that the steps
@@ -996,43 +1014,28 @@ fn moved(y: Num, of_one: bool) -> Num {
     value((v + n * size * 2f64.powi(-23)).to_bits(), F64, false)
 }
 
-/// The functions the hardware gives to about a last place: the true value (by doubles), and
-/// whether it is one no table could miss (a special value; a power of two's reciprocal). That
-/// the others are exact at powers of two nothing says.
-fn inexact(stem: &str, a: Num) -> (Num, bool) {
+/// The same functions by doubles: for a half, which is the true value rounded once, and for what is no
+/// number, endless or 0.
+fn inexact(stem: &str, a: Num) -> Num {
     let x = match a {
-        Num::Nan(_) => return (a, true),
+        Num::Nan(_) => return a,
         Num::Inf(n) => if n { f64::NEG_INFINITY } else { f64::INFINITY },
         Num::Fin { neg, m, e } => {
             let v = m as f64 * 2f64.powi(e);
             if neg { -v } else { v }
         }
     };
-    let turns = matches!(stem, "sin" | "cos");
-    let quarter = turns && (4.0 * x).fract() == 0.0;
     let y = match stem {
         "rcp" | "rcp_iflag" => 1.0 / x,
         "rsq" => 1.0 / if x == 0.0 { x } else { x.sqrt() },
         "sqrt" => x.sqrt(),
         "exp" => x.exp2(),
         "log" => x.log2(),
-        // (in turns; a quarter turn is met exactly)
-        _ if quarter => {
-            let q = (4.0 * (x - x.trunc())) as i32 + i32::from(stem == "cos");
-            match q.rem_euclid(4) {
-                1 => 1.0,
-                3 => -1.0,
-                // (every other zero is +0: the chip)
-                _ if x == 0.0 && stem == "sin" => x,
-                _ => 0.0,
-            }
-        }
-        "sin" => (std::f64::consts::TAU * (x - x.trunc())).sin(),
-        _ => (std::f64::consts::TAU * (x - x.trunc())).cos(),
+        "cos" if x == 0.0 => 1.0,
+        _ if x == 0.0 => x,
+        _ => return num::MADE,
     };
-    let power = matches!(a, Num::Fin { m, .. } if m.is_power_of_two());
-    let whole = matches!(stem, "rcp" | "rcp_iflag") && power;
-    (value(y.to_bits(), F64, false), whole || x == 0.0 || !y.is_finite() || x.is_infinite())
+    value(y.to_bits(), F64, false)
 }
 
 /// The last step of a division: the quotient `q` of `c` by `b`, or what the special cases give.
@@ -1183,4 +1186,73 @@ fn packed_op(m: &mut Machine, mode: u32, name: &str, v: &Valu, s: [u64; 3], acc:
         r |= (half & 0xffff) << (16 * h);
     }
     Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the table unit gives for `bits`, as a program without modifiers gets it (singles flushed, the
+    /// others' denormals kept).
+    fn answer(name: &str, bits: u64) -> u64 {
+        let f = match &name[name.len() - 3..] {
+            "f16" => F16,
+            "f32" => F32,
+            _ => F64,
+        };
+        round(table(&name[2..name.len() - 4], value(bits, f, f == F32), f), f, 0, f == F32)
+    }
+
+    #[test]
+    fn the_table_unit_gives_a_chips_bits() {
+        // (a gfx1036's answers, at random places)
+        const CHIP: &[(&str, &[(u64, u64)])] = &[
+            ("v_rcp_f32", &[(0x3f7c8016, 0x3f81c62a), (0x3c1a33ad, 0x42d4802c), (0x4333fa9d, 0x3bb610d4), (0x3d49d2e5, 0x41a25c04), (0x3da99921, 0x414135ab), (0x3d00b611, 0x41fe95e1), (0x3f404bdd, 0x3faa6756), (0x3b435b62, 0x43a7bbe6)]),
+            ("v_rcp_iflag_f32", &[(0x380ffa60, 0x46e3971d), (0x38374dec, 0x46b2c345), (0x42bba229, 0x3c2ea36d), (0x43251088, 0x3bc68429), (0x3cf14fe7, 0x4207ca7b), (0x41715b76, 0x3d87c3fa), (0x3bc0c03a, 0x432a0077), (0x4035d669, 0x3eb4346e)]),
+            ("v_rsq_f32", &[(0x3c1fe88b, 0x4121f47b), (0x3f7cc8a8, 0x3f80cfcc), (0x3f292534, 0x3f9d7884), (0x3881e3a3, 0x42fe21a7), (0x3aa809c3, 0x41df6e05), (0x3f7db982, 0x3f80929a), (0x3c20face, 0x41216a49), (0x3cfbd949, 0x40b6814f)]),
+            ("v_sqrt_f32", &[(0x3f836929, 0x3f81b1b6), (0x3f7fa8bd, 0x3f7fd45b), (0x3f6357b8, 0x3f713f06), (0x3f838934, 0x3f81c185), (0x3f8b5cf0, 0x3f858f8c), (0x3e50dcdd, 0x3ee73bbd), (0x3b67d7ff, 0x3d739f66), (0x3ca994b0, 0x3e1354ab)]),
+            ("v_exp_f32", &[(0x4136e124, 0x452c711c), (0x384a0cb1, 0x3f800118), (0x391ae201, 0x3f80035b), (0x3e24b1d2, 0x3f8f1873), (0x3b3d1803, 0x3f80419a), (0x3f7f0aad, 0x3fff562d), (0x3f7fbaa7, 0x3fffcff3), (0x3f77add8, 0x3ffa4bff)]),
+            ("v_log_f32", &[(0x4213b667, 0x40a69cdc), (0x3a9431b6, 0xc11c9e55), (0x3d388609, 0xc08f1d66), (0x3f819685, 0x3c91b80a), (0x386a9422, 0xc1620465), (0x40add12e, 0x401c4054), (0x3de1ab1b, 0xc04ba4e6), (0x42592f80, 0x40b868ba)]),
+            ("v_sin_f32", &[(0x3fc15087, 0xbd840fee), (0x4296ab50, 0x3f5cae5b), (0x40109cbf, 0x3f7f89a1), (0x3eceb359, 0x3f119a1e), (0x3f19f9ed, 0xbf186117), (0x3d553d68, 0x3ea481eb), (0x3f80e96c, 0x3d37449c), (0x396ba216, 0x3ab910d6)]),
+            ("v_cos_f32", &[(0x3f81eb42, 0x3f7edd75), (0x42ed5949, 0xbeea343a), (0x435f7229, 0xbf715f58), (0x3f8053e6, 0x3f7ff784), (0x427cdbab, 0x3e62650e), (0x3a9ca5cc, 0x3f7ffe26), (0x3ec4e945, 0xbf3f9812), (0x3c3dbeb9, 0x3f7f5292)]),
+            ("v_rcp_f16", &[(0x10d4, 0x66a1), (0x638a, 0x143f), (0x3555, 0x4200), (0x2e66, 0x4900)]),
+            ("v_rsq_f16", &[(0x10d4, 0x5126), (0x638a, 0x281f), (0x3555, 0x3eee), (0x2e66, 0x4253)]),
+            ("v_sqrt_f16", &[(0x10d4, 0x2637), (0x638a, 0x4fc4), (0x3555, 0x389e), (0x2e66, 0x350f)]),
+            ("v_exp_f16", &[(0x10d4, 0x3c00), (0x638a, 0x7c00), (0x3555, 0x3d0a), (0x2e66, 0x3c49)]),
+            ("v_log_f16", &[(0x10d4, 0xc95d), (0x638a, 0x48f5), (0x3555, 0xbe57), (0x2e66, 0xc2a5)]),
+            ("v_sin_f16", &[(0x10d4, 0x1b96), (0x638a, 0x0), (0x3555, 0x3aee), (0x2e66, 0x38b4)]),
+            ("v_cos_f16", &[(0x10d4, 0x3c00), (0x638a, 0x3c00), (0x3555, 0xb7fe), (0x2e66, 0x3a79)]),
+            ("v_rcp_f64", &[(0x4a7cb11d2f22b2f2, 0x3561d84401300000), (0xe326bc49151fd6f0, 0x9cb685155eb80000), (0xa311eb75eb186d1a, 0xdccc926160c80000), (0x3b09607076a6c37e, 0x44d42d0cb8dc0000)]),
+            ("v_rsq_f64", &[(0x4d7d38b308ffdd51, 0x3927adc2d64c0000), (0x2fbb3348fdd18a7, 0x5e685202d2060000), (0x26b67824b7605820, 0x4c8b00d12dcc0000), (0xe875cfa8c85559c, 0x58a2b9ad5fb40000)]),
+            ("v_sqrt_f64", &[(0x171a8e634b91a4c9, 0x2b849cf311e80000), (0x4e03faa2eea7027, 0x2266cd7680960000), (0x55ccec142ed9aab4, 0x4ade6c14e0540000), (0x6db4b0ca7b9fc4ec, 0x56d231dc0aaa0000)]),
+        ];
+        for (name, pairs) in CHIP {
+            for &(x, want) in *pairs {
+                let got = answer(name, x);
+                assert_eq!(got, want, "{name} {x:#x}: {got:#x}, the chip {want:#x}");
+            }
+        }
+    }
+
+    /// The same over a folder of a chip's answers (LARP_IGPU_TABLES): a file a function, `v_rcp_f32.bin`, of
+    /// pairs of 64-bit words, input and answer.
+    #[test]
+    fn the_table_unit_gives_a_chips_bits_everywhere() {
+        let Ok(dir) = std::env::var("LARP_IGPU_TABLES") else { return };
+        let mut wrong = 0;
+        for file in std::fs::read_dir(dir).unwrap().flatten() {
+            let name = file.file_name().to_string_lossy().trim_end_matches(".bin").to_owned();
+            let bytes = std::fs::read(file.path()).unwrap();
+            let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
+            let bad: Vec<_> = bytes
+                .chunks_exact(16)
+                .map(|p| (word(&p[..8]), word(&p[8..])))
+                .filter(|&(x, want)| answer(&name, x) != want)
+                .map(|(x, want)| format!("{x:#x}: {:#x}, the chip {want:#x}", answer(&name, x)))
+                .collect();
+            println!("TABLE {name}: {} of {} differ {:?}", bad.len(), bytes.len() / 16, &bad[..bad.len().min(4)]);
+            wrong += bad.len();
+        }
+        assert_eq!(wrong, 0);
+    }
 }
