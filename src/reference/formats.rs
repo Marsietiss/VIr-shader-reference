@@ -191,6 +191,11 @@ fn elements_of_every_kind_read_as_their_values() {
     assert_eq!(read(50, &(3u32 << 30 | 1023).to_le_bytes()), [f(1.0), f(0.0), f(0.0), f(1.0)]);
     assert_eq!(read(36, &(15u32 << 6 | 1 << 11 | 31 << 27).to_le_bytes()), [f(1.0), f(2f32.powi(-20)), f(f32::INFINITY), None]);
     assert_eq!(read(3, &[200]), [f(200.0), None, None, None]);
+    // A NaN keeps its sign and payload, and a signalling one stays one (gfx1036: buffers and images).
+    for (half, single) in [(0xfc01u16, 0xff80_2000), (0xfe56, 0xffca_c000), (0x7e12, 0x7fc2_4000), (0x7c0a, 0x7f81_4000)] {
+        assert_eq!(read(13, &half.to_le_bytes())[0], Some(single));
+    }
+    assert_eq!(read(36, &0x7c1u32.to_le_bytes())[0], Some(0x7f82_0000));
     assert!(Format::of(0).is_err() && Format::of(78).is_err());
 }
 
