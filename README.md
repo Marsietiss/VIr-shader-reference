@@ -14,6 +14,11 @@ cargo run --release -- cases --only sqrt   # only files with this text in their 
 cargo run --release -- cases --strict      # exit code 1 if anything differs
 ```
 
+```
+cargo run --release -- show some.case               # runs one and prints all its memory and exports
+cargo run --release -- text code.bin [wave32]       # the program as AMD's assembler writes it
+```
+
 As a library: `reference::run(code, dispatch, memory)` runs a compute program on the memory you
 give it; `run_from` starts a program of a graphics stage. `Run::open` names every rule the run
 leaned on that neither the guide nor the chip settles. What the model does not know it refuses by
@@ -32,6 +37,7 @@ the whole case count as "differs", and the inputs are chosen to be nasty.
 | `cases/cube`: cube images, faces, edges and corners | 30 | 0 | 0 | 30 |
 | `cases/atomics`: image atomics within one wave | 40 | 0 | 0 | 40 |
 | `cases/nan`: NaN and denormal point samples of small floats | 14 | 0 | 0 | 14 |
+| `cases/lod`: `image_get_lod`, the level a sample asks for | 103 | 0 | 0 | 103 |
 | `ops` (release download): every vector operation, with modifiers | 1056 | 0 | 0 | 1056 |
 | `memory` (release download): buffers, atomics, group memory | 1489 | 0 | 0 | 1489 |
 | `rays` (release download): ray-box and ray-triangle tests, 32 and 64 bit | 130 | 0 | 0 | 130 |
@@ -45,7 +51,6 @@ As a control, 16 cases with a planted wrong value are all reported as different.
 Still open, being worked on:
 
 - **Images with several mip levels, tiled or compressed**: the model refuses them by name.
-- **`image_get_lod`**: no chip case yet.
 
 What the chip does and the model now does too: the sample place snapped to 1/256 of a texel (ties
 to even), every filter of 1-D to 3-D and cube images (by the chip's passes), compare samples,
@@ -53,6 +58,9 @@ gathers, stores, image atomics within a wave, NaN and denormal point samples, ra
 ray-triangle tests, scalar operations and mode registers, interpolation, and `v_rcp`, `v_rsq`,
 `v_sqrt`, `v_exp`, `v_log`, `v_sin`, `v_cos` in 16, 32 and 64 bits plus `v_trig_preop_f64`, bit
 for bit: one formula and a table row per input segment (`src/reference/table.rs`).
+
+The answers don't depend on the computer it runs on: what is not a number gets the chip's sign on ARM too
+(found by Gear on an Apple M5 Max; x86 had given the chip's sign by itself).
 
 The chip here is a close relative of other RDNA 2 parts, not each of them. A match is strong
 evidence for them, not proof.

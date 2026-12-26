@@ -1,33 +1,32 @@
-//! Cases from a real RDNA 2 chip, and the model run on them. A case holds the machine code the chip
-//! ran, the memory it started from, the groups' first SGPRs and the bytes the chip wrote. The model
-//! runs the same code on the same memory and is compared byte for byte.
+//! Case files: a program, the memory and registers it starts from and, if known, the bytes it should
+//! leave. One item a line:
 //!
-//! Case file, one item a line: `name`, `wave64 0|1`, `vgprs n`, `threads x y z`, `ids n`,
-//! `float_mode n`, `code <hex>`, `group <sgpr hex words>` (one line a group, run in order on the
-//! same memory), `mem <addr hex> <hex bytes>`, `out <addr hex> <hex bytes the chip left>`,
-//! `param <12 hex words>` (an attribute a line: P0, P10 and P20, four channels each; the chip's program
-//! puts the same words into group memory, where its interpolation reads them),
-//! `lds_bytes n` (group memory, 0 at the start), `lane_bytes n` (bytes of an output that belong to
-//! one lane, for the report; 0 = none).
+//! `name`, `wave64 0|1`, `vgprs n`, `threads x y z`, `ids n` (thread id components in v0..), `float_mode n`,
+//! `code <hex>`, `group <sgpr hex words>` (one line a group, run in order on the same memory),
+//! `mem <addr hex> <hex bytes>`, `out <addr hex> <hex bytes that are right>`, `param <12 hex words>` (an
+//! attribute a line: P0, P10 and P20, four channels each), `lds_bytes n` (group memory, 0 at the start),
+//! `lane_bytes n` (bytes of an output that belong to one lane, for the report).
 
-use crate::reference::{Dispatch, Memory, Order, Param, Start, run_from};
 use std::path::Path;
 
+use crate::reference::{Dispatch, Export, Memory, Order, Param, Start, run_from};
+
+/// One program with its memory, registers and (if known) right answers.
 #[derive(Default)]
 pub struct Case {
     pub name: String,
-    wave64: bool,
-    vgprs: u16,
-    threads: [u32; 3],
-    ids: u8,
-    float_mode: u8,
-    code: Vec<u8>,
-    groups: Vec<Vec<u32>>,
-    mem: Vec<(u64, Vec<u8>)>,
-    out: Vec<(u64, Vec<u8>)>,
+    pub wave64: bool,
+    pub vgprs: u16,
+    pub threads: [u32; 3],
+    pub ids: u8,
+    pub float_mode: u8,
+    pub code: Vec<u8>,
+    pub groups: Vec<Vec<u32>>,
+    pub mem: Vec<(u64, Vec<u8>)>,
+    pub out: Vec<(u64, Vec<u8>)>,
     pub lane_bytes: usize,
-    lds_bytes: u32,
-    params: Vec<Param>,
+    pub lds_bytes: u32,
+    pub params: Vec<Param>,
 }
 
 fn hex(s: &str) -> Vec<u8> {
@@ -68,14 +67,18 @@ pub fn parse(text: &str) -> Case {
 /// Equal bytes, the differing ones (offset in the output, chip, model), and the run's open rules.
 pub struct Verdict {
     pub bytes: usize,
-    /// Output, lane, what the chip left, what the model left.
     pub diffs: Vec<(usize, usize, Vec<u8>, Vec<u8>)>,
-    /// Rules the run leaned on that nothing settles.
     pub open: Vec<&'static str>,
+    pub exports: Vec<Export>,
+    pub steps: u64,
+    /// The memory after the run.
+    pub mem: Memory,
 }
 
+/// Runs a case and compares what it says the outputs should be.
 pub fn check(c: &Case) -> Result<Verdict, String> {
     let mut mem = Memory(c.mem.clone());
+    let (mut exports, mut steps) = (Vec::new(), 0);
     let mut open = std::collections::BTreeSet::new();
     for sgprs in &c.groups {
         let d = Dispatch {
@@ -90,9 +93,11 @@ pub fn check(c: &Case) -> Result<Verdict, String> {
             limit: 1 << 24,
         };
         let r = run_from(&c.code, &d, &Start { params: c.params.clone(), ..Start::default() }, &mut mem)?;
+        exports.extend(r.exports);
+        steps += r.steps;
         open.extend(r.open);
     }
-    let mut v = Verdict { bytes: 0, diffs: Vec::new(), open: open.into_iter().collect() };
+    let mut v = Verdict { bytes: 0, diffs: Vec::new(), open: open.into_iter().collect(), exports, steps, mem: Memory::default() };
     for (k, (at, chip)) in c.out.iter().enumerate() {
         let lane = c.lane_bytes.max(4);
         for (j, want) in chip.chunks(lane).enumerate() {
@@ -106,6 +111,7 @@ pub fn check(c: &Case) -> Result<Verdict, String> {
             }
         }
     }
+    v.mem = mem;
     Ok(v)
 }
 

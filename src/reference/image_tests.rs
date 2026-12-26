@@ -108,15 +108,21 @@ fn a_load_takes_its_texel_and_a_store_puts_it_there() {
 
 /// The component of one thread's sample at (u, v) of a 4 x 2 image of one float: 0 1 2 3 / 4 5 6 7.
 fn sampled(op: u32, dmask: u32, at: [f32; 2], sampler: [u32; 4]) -> Vec<f32> {
+    sampled_by(op, dmask, &at.map(f32::to_bits), sampler, false)
+}
+
+/// [`sampled`] with the address registers as they are, from v1 on; `halves`: 16-bit coordinates.
+fn sampled_by(op: u32, dmask: u32, address: &[u32], sampler: [u32; 4], halves: bool) -> Vec<f32> {
     let mut texels = vec![0u8; 512];
     texels[..16].copy_from_slice(&bytes(&[0., 1., 2., 3.]));
     texels[256..272].copy_from_slice(&bytes(&[4., 5., 6., 7.]));
     let mut s = descriptor(0x1_0000, R32F, [4, 2, 1], D2).to_vec();
     s.extend(descriptor(0x2_0000, RGBA32F, [1, 1, 1], D2));
     s.extend(sampler);
-    s.extend(at.map(f32::to_bits));
-    let mut words = vec![mov(1, 20), mov(2, 21), mov(3, 128), mov(4, 128), mov(5, 128), mov(6, 128), mov(7, 128)];
-    words.extend(image(op, dmask, 1, false, 4, 1, 0, 16));
+    s.extend(address);
+    let mut words: Vec<u32> = (0..7).map(|k| mov(1 + k, if (k as usize) < address.len() { 20 + k } else { 128 })).collect();
+    let [a, b] = image(op, dmask, 1, false, 4, 1, 0, 16);
+    words.extend([a, b | u32::from(halves) << 30]);
     words.extend(image(STORE, 15, 1, true, 4, 6, 8, 0)); // (v6 and v7 are overwritten by four results)
     words.push(END);
     // The address of the store: v8 and v9, zero from the start.
@@ -145,6 +151,53 @@ fn a_filtered_sample_weighs_the_texels_beside_its_place() {
     // A point sample takes the texel it lies in. The planted fault: the linear filter there.
     assert_eq!(one([0.3, 0.75], CLAMP, 0), 5.0);
     assert!(one([0.3, 0.75], CLAMP, LINEAR) != 5.0);
+}
+
+/// 16-bit coordinates: two to a register, the lower half first; offsets and the bias keep a register each
+/// (gfx1036, a16probe.py). The planted fault: the halves the other way round.
+#[test]
+fn a_sample_takes_its_place_from_halves() {
+    const SAMPLE_B: u32 = 0x25;
+    const SAMPLE_LZ_O: u32 = 0x37;
+    let (u, v) = (0x3600, 0x3400); // 0.375, 0.25: the middle of texel 1 of the first row
+    let of = |op, address: &[u32]| sampled_by(op, 1, address, [CLAMP, 0, LINEAR, 0], true)[0];
+    assert_eq!(of(SAMPLE_LZ, &[v << 16 | u]), 1.0);
+    assert_eq!(of(SAMPLE_LZ, &[u << 16 | v]), 1.5);
+    assert_eq!(of(SAMPLE_LZ_O, &[1, v << 16 | u]), 2.0);
+    assert_eq!(of(SAMPLE_B, &[0x7777_3c00, v << 16 | u]), 1.0);
+}
+
+/// A compare sample of four floats says so with the image's address (no device compares that format); of one
+/// float it compares: 0.5 LESS than the texel, 1 to 3 on the first row.
+#[test]
+fn a_compare_of_four_floats_is_refused_by_name() {
+    const SAMPLE_C_LZ: u32 = 0x2f;
+    let of = |format: u32| {
+        let mut texels = vec![0u8; 512];
+        texels[..16].copy_from_slice(&bytes(&[0., 1., 2., 3.]));
+        let mut s = descriptor(0x1_0000, format, [1, 1, 1], D2).to_vec();
+        s.extend([0; 8]);
+        s.extend([CLAMP | 1 << 12, 0, 0, 0]);
+        s.extend([0.5f32, 0.5, 0.5].map(f32::to_bits));
+        let mut words = vec![mov(1, 20), mov(2, 21), mov(3, 22)];
+        words.extend(image(SAMPLE_C_LZ, 1, 1, false, 4, 1, 0, 16));
+        words.push(END);
+        go(&words, 1, s, &mut Memory(vec![(0x1_0000, texels)])).map(|r| r.open)
+    };
+    assert_eq!(super::compared(&of(RGBA32F).unwrap_err()), Some(0x1_0000));
+    assert!(of(R32F).unwrap().is_empty());
+    assert_eq!(super::compared("the image at 65536 is reached through dimension 2, which"), None);
+}
+
+/// Beyond a shadow map 0.5 is compared with the border: less or equal white is lit, and black, which a border that
+/// is always 0 would give for both, is not.
+#[test]
+fn a_compare_beyond_the_image_takes_the_border() {
+    const SAMPLE_C_LZ: u32 = 0x2f;
+    let at = |u: f32, border: u32| sampled_by(SAMPLE_C_LZ, 1, &[0.5, u, 0.25].map(f32::to_bits), [6 | 6 << 3 | 6 << 6 | 3 << 12, 0, 0, border << 30], false)[0];
+    assert_eq!([at(-3.0, 2), at(-3.0, 1), at(-3.0, 0)], [1.0, 0.0, 0.0]);
+    // inside, the texels 0 and 1 of the first row, whatever the border
+    assert_eq!([at(0.1, 2), at(0.4, 0)], [0.0, 1.0]);
 }
 
 /// `image_sample_l` with a point sampler at (u, v, layer, level) of two layers of 4 x 2 floats: x + 4 y + 10 layer.
@@ -209,10 +262,43 @@ fn an_images_size_comes_in_whole_texels_by_the_mask() {
     assert_eq!(both, [12, 5]);
     assert!(r.open.is_empty());
     // (height and levels: the mask's components in order; no depth, and nothing of a level that is not there,
-    // but one level still: gfx1036, builds\igpu-oracle\imgop2.py)
+    // but one level still: gfx1036, chip/imgop2.py)
     assert_eq!(sized(0b1010, 0).0, [5, 1]);
     assert_eq!(sized(0b1100, 0).0, [0, 1]);
     assert_eq!(sized(0b1001, 1).0, [0, 1]);
+}
+
+#[test]
+fn an_atomic_of_two_dwords_takes_them_as_one_number() {
+    const UMAX: u32 = 0x17;
+    // texel (1, 0), 1 below 7, after a greatest with `x`; what came back is stored into texel (2, 0)
+    let after = |x: [u32; 2], dmask: u32, format: u32| {
+        let mut words = vec![mov(1, 129), mov(2, 128), mov(4, 128 + x[0]), mov(5, 128 + x[1])];
+        words.extend(image(UMAX, dmask, 1, true, 4, 1, 0, 0));
+        // (with glc: the value before comes back)
+        words[4] |= 1 << 13;
+        words.push(mov(1, 130));
+        words.extend(image(STORE, dmask, 1, true, 4, 1, 0, 0));
+        words.push(END);
+        let texels: Vec<u8> = (0..64u32).flat_map(|i| if i % 2 == 0 { 1u32 } else { 7 }.to_le_bytes()).collect();
+        let mut mem = Memory(vec![(0x1_0000, texels)]);
+        let mut view = descriptor(0x1_0000, format, [32, 1, 1], D2);
+        if dmask == 3 {
+            // (the selects a view of two components has, X Y 0 1: with X Y Z W a store takes the fourth for the second)
+            view[3] = view[3] & !0xFFF | 0x22C;
+        }
+        go(&words, 1, view.to_vec(), &mut mem)?;
+        let dword = |i: usize| u32::from_le_bytes(mem.0[0].1[4 * i..][..4].try_into().unwrap());
+        Ok::<_, String>([0, 1, 2, 3, 4, 5].map(dword))
+    };
+    const RG32U: u32 = 62;
+    assert_eq!(after([9, 7], 3, RG32U).unwrap(), [1, 7, 9, 7, 1, 7], "the greater lower half of equal upper ones");
+    assert_eq!(after([0, 8], 3, RG32U).unwrap(), [1, 7, 0, 8, 1, 7], "the upper half decides");
+    // The fault this was written for: the lower halves compared alone.
+    assert_eq!(after([9, 6], 3, RG32U).unwrap(), [1, 7, 1, 7, 1, 7], "a lesser upper half changes nothing");
+    // one dword a texel for one, two for two
+    assert_eq!(after([9, 6], 1, 20).unwrap(), [1, 9, 7, 7, 1, 7], "texel (1, 0) of one dword is the second");
+    assert!(after([9, 6], 1, RG32U).is_err() && after([9, 6], 3, 20).is_err() && after([9, 6], 15, RG32U).is_err());
 }
 
 #[test]

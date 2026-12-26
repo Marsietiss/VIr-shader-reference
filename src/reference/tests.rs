@@ -266,3 +266,38 @@ fn a_place_below_zero_and_the_offset_that_brings_it_back_is_inside() {
         assert_eq!([got[id], got[64 + id], got[96 + id]], [id as u32, id as u32 + 7, id as u32 + 7], "lane {id}");
     }
 }
+
+#[test]
+fn an_index_whose_byte_passes_32_bits_is_counted_and_past_the_view() {
+    // v1 = 7; v1 = the view's record v2 (idxen); lds[4 * id] = v1
+    let go = |index: u32| {
+        let mut w = vec![vop1(1, 1, 135), vop1(1, 2, 255), index]; // v_mov_b32
+        w.extend([0x38 << 26 | 0x0C << 18 | 1 << 13, 128 << 24 | 1 << 8 | 2]); // buffer_load_dword v1, v2, s[0:3], 0 idxen
+        w.extend(store_by_id(1));
+        let code: Vec<u8> = w.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut sgprs = vec![0x10000, 16 << 16, 4, 0xFAC | 20 << 12];
+        sgprs.resize(8, 0);
+        let d = Dispatch { wave64: false, vgprs: 16, threads: [2, 1, 1], sgprs, ids: 1, lds_bytes: 1024, float_mode: 0xC0, order: Order::Forward, limit: 1 << 20 };
+        super::past::taken();
+        let r = run(&code, &d, &mut Memory(vec![(0x10000, 9u32.to_le_bytes().repeat(16))])).unwrap();
+        (dwords(&r)[..2].to_vec(), super::past::taken()[&(0x10000, 16)])
+    };
+    let asked = |all, past_32, past_31, inside, most| super::past::Asked { all, past_32, past_31, inside, most };
+    assert_eq!(go(3), (vec![9, 9], asked(2, 0, 0, 0, 3)));
+    // (a 32-bit byte would be 16 here, record 1 of the view)
+    assert_eq!(go(0x1000_0001), (vec![0, 0], asked(2, 2, 2, 2, 0x1000_0001)));
+    assert_eq!(go(0x0800_0000), (vec![0, 0], asked(2, 0, 2, 0, 0x0800_0000)));
+}
+
+#[test]
+fn a_first_lane_read_tells_whether_the_lanes_part() {
+    // s0 = first(v0), the thread's number: parted; v1 = 7, s1 = first(v1): one value
+    let w = [vop1(2, 0, v(0)), vop1(1, 1, 135), vop1(2, 1, v(1)), END];
+    super::past::firsts();
+    go(&w, false, 8, Order::Forward).unwrap();
+    let first = |waves, parted| super::past::First { waves, parted };
+    assert_eq!(super::past::firsts().into_iter().collect::<Vec<_>>(), [(4, first(1, 1)), (12, first(1, 0))]);
+    // (a wave with one lane on decides nothing)
+    go(&w, false, 1, Order::Forward).unwrap();
+    assert!(super::past::firsts().is_empty());
+}

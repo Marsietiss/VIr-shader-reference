@@ -63,6 +63,28 @@ thread_local! {
 }
 
 thread_local! {
+    /// [`fma_twice`]: a single's fused multiply-add rounds its product first.
+    static TWICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What `f` gives where each single-precision fused multiply-add (`v_fma_f32`, `v_fmac_f32`,
+/// `v_fmaak_f32`, `v_fmamk_f32`) rounds its product before the sum, as a device may run DXIL's
+/// `FMad` (the translation's form of them; D3D lets it round once or twice). Not the console's
+/// rule: the device's, to tell a device's rounding from a program's own difference
+/// (seen in a comparison of whole programs).
+pub fn fma_twice<T>(f: impl FnOnce() -> T) -> T {
+    TWICE.set(true);
+    let x = f();
+    TWICE.set(false);
+    x
+}
+
+/// Whether [`fma_twice`] is on.
+pub(crate) fn twice() -> bool {
+    TWICE.get()
+}
+
+thread_local! {
     /// The seed of [`nudged`] (0: none), and how many results it has moved.
     static NUDGE: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
@@ -99,6 +121,30 @@ pub fn other_nan<T>(f: impl FnOnce() -> T) -> T {
     let x = f();
     OTHER.set(false);
     x
+}
+
+/// The ways the calling thread has the interpreter take ([`other_nan`], [`fma_twice`], `bvh::other_order`), for another
+/// thread that does a part of its work.
+#[derive(Clone, Copy)]
+pub struct Ways {
+    nan: bool,
+    twice: bool,
+    order: bool,
+}
+
+pub fn ways() -> Ways {
+    Ways { nan: OTHER.get(), twice: TWICE.get(), order: super::bvh::is_other() }
+}
+
+impl Ways {
+    /// What `f` gives in these ways.
+    pub fn within<T>(self, f: impl FnOnce() -> T) -> T {
+        let was = (OTHER.replace(self.nan), TWICE.replace(self.twice));
+        let x = if self.order { super::bvh::other_order(f) } else { f() };
+        OTHER.set(was.0);
+        TWICE.set(was.1);
+        x
+    }
 }
 
 /// MODE's round modes: 0 nearest even, 1 to +infinity, 2 to -infinity, 3 toward zero.

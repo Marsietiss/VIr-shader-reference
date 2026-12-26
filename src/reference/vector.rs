@@ -209,6 +209,8 @@ fn lanes(m: &mut Machine, w: &mut Wave, name: &str, v: &Valu) -> R<bool> {
         "v_nop" | "v_pipeflush" | "v_clrexcp" => {}
         "v_readfirstlane_b32" => {
             let x = raw(w, &v.src[0], on.first().copied().unwrap_or(0), Ty::B32)?;
+            let held = on.iter().map(|&l| raw(w, &v.src[0], l, Ty::B32).map(|x| x as u32)).collect::<R<Vec<_>>>()?;
+            super::past::first(w.pc, held.into_iter());
             w.set_op(v.dst, x)?;
         }
         "v_readlane_b32" => {
@@ -844,7 +846,7 @@ fn parts(x: Num) -> (Num, i32) {
 }
 
 /// The operations on singles, halves and doubles.
-fn float_op(m: &mut Machine, mode: u32, name: &str, f: Fmt, v: [Num; 3], acc: Num) -> R<Num> {
+fn float_op(_m: &mut Machine, mode: u32, name: &str, f: Fmt, v: [Num; 3], acc: Num) -> R<Num> {
     let (r, flush_in, flush) = rules(mode, f);
     let [a, b, c] = v;
     let zero = |x: Num| matches!(x, Num::Fin { m: 0, .. });
@@ -859,6 +861,9 @@ fn float_op(m: &mut Machine, mode: u32, name: &str, f: Fmt, v: [Num; 3], acc: Nu
         "subrev" => add(neg(a), b, r),
         "mul" => mul(a, b),
         "mul_legacy" => legacy(),
+        // (`num::fma_twice`: the device's `FMad` that rounds the product, singles alone)
+        "fma" | "fmaak" | "fmamk" if num::twice() && f == num::F32 => add(rounded(mul(a, b)), c, r),
+        "fmac" if num::twice() && f == num::F32 => add(rounded(mul(a, b)), acc, r),
         "fma" | "fmaak" | "fmamk" => add(mul(a, b), c, r),
         "fmac" => add(mul(a, b), acc, r),
         "mad" | "madak" | "madmk" => add(rounded(mul(a, b)), c, r),
@@ -1048,7 +1053,8 @@ fn inexact(stem: &str, a: Num) -> Num {
         _ if x == 0.0 => x,
         _ => return num::MADE,
     };
-    value(y.to_bits(), F64, false)
+    // (the sign of what is no number would be this processor's: x86 makes it minus as the chip does, ARM plus. Found by Gear on an M5 Max.)
+    if y.is_nan() { num::MADE } else { value(y.to_bits(), F64, false) }
 }
 
 /// The last step of a division: the quotient `q` of `c` by `b`, or what the special cases give.
@@ -1247,11 +1253,21 @@ mod tests {
         }
     }
 
-    /// The same over a folder of a chip's answers (LARP_IGPU_TABLES): a file a function, `v_rcp_f32.bin`, of
+    #[test]
+    fn no_number_has_the_chips_sign_on_every_processor() {
+        for stem in ["log", "rsq", "sqrt"] {
+            for (f, less, want) in [("f16", 0xfc00, 0xfe00), ("f32", 0xff80_0000, 0xffc0_0000)] {
+                let got = answer(&format!("v_{stem}_{f}"), less);
+                assert_eq!(got, want, "v_{stem}_{f} of minus infinity: {got:#x}");
+            }
+        }
+    }
+
+    /// The same over a folder of a chip's answers (MODEL_TABLES): a file a function, `v_rcp_f32.bin`, of
     /// pairs of 64-bit words, input and answer.
     #[test]
     fn the_table_unit_gives_a_chips_bits_everywhere() {
-        let Ok(dir) = std::env::var("LARP_IGPU_TABLES") else { return };
+        let Ok(dir) = std::env::var("MODEL_TABLES") else { return };
         let mut wrong = 0;
         for file in std::fs::read_dir(dir).unwrap().flatten() {
             let name = file.file_name().to_string_lossy().trim_end_matches(".bin").to_owned();

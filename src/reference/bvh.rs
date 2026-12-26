@@ -1,7 +1,7 @@
 //! The ray-tracing node test: one ray against one node, `image_bvh_intersect_ray` and
 //! `image_bvh64_intersect_ray`.
 //!
-//! What a chip of the console's family does (gfx1036, through `builds\igpu-oracle`: ry17.py, bx3.py, bx6.py), bit
+//! What a chip of the console's family does (gfx1036, through `chip`: ry17.py, bx3.py, bx6.py), bit
 //! for bit: every step is a single cut toward zero. Public descriptions of the instruction say nothing of the
 //! roundings, of a miss's other words, of edges or of equal distances; that the console's chip does the same
 //! is likely and not proven. It is another way than the translator's lowering (`emit/intersect.rs`).
@@ -83,11 +83,11 @@ fn sign(x: f32) -> i32 {
     i32::from(x > 0.0) - i32::from(x < 0.0)
 }
 
-/// Adds a line to the file `LARP_REFERENCE_RAYS` names, if it names one.
+/// Adds a line to the file `MODEL_RAYS` names, if it names one.
 pub fn note(text: impl FnOnce() -> String) {
     static AT: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
-    if let Some(mut f) = AT.get_or_init(|| std::fs::File::create(std::env::var("LARP_REFERENCE_RAYS").ok()?).ok()).as_ref() {
-        std::io::Write::write_all(&mut f, text().as_bytes()).expect("LARP_REFERENCE_RAYS");
+    if let Some(mut f) = AT.get_or_init(|| std::fs::File::create(std::env::var("MODEL_RAYS").ok()?).ok()).as_ref() {
+        std::io::Write::write_all(&mut f, text().as_bytes()).expect("MODEL_RAYS");
     }
 }
 

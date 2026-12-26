@@ -71,7 +71,7 @@ fn register(op: &Operand) -> R<usize> {
 }
 
 /// `v_interp_*_f32`. Each step is fused, with one rounding: gfx1036, 57,344 steps from a compute
-/// program (`builds\igpu-oracle\interp2.py`), and two other emulators' tools; the guide says "muladd".
+/// program (`chip/interp2.py`), and two other emulators' tools; the guide says "muladd".
 pub(super) fn interpolate(m: &mut Machine, w: &mut Wave, name: &str, dst: &Operand, src: &Operand, attr: &Operand) -> R<()> {
     let ([p0, p10, p20], _) = attribute(m, attr)?;
     let to = register(dst)?;

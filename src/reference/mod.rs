@@ -1,4 +1,4 @@
-//! TRANSLATOR-2, piece 2b: the reference. A console compute program run on the CPU from its
+//! The reference. A console compute program run on the CPU from its
 //! machine code: 32 or 64 lanes a wave, EXEC, VCC, SCC, M0, MODE, group memory and memory.
 //!
 //! It shares [`crate::gfx10`]'s decoder with the translator and nothing else: not the IR, the
@@ -19,6 +19,8 @@
 pub mod bvh;
 mod formats;
 mod image;
+pub mod past;
+mod level;
 pub mod num;
 mod run;
 mod scalar;
@@ -27,7 +29,7 @@ mod stage;
 mod table;
 mod vector;
 
-pub use image::{Wanted, asked, mistaken, unmade};
+pub use image::{Wanted, asked, compared, mistaken, unmade, wanted};
 pub use run::{CODE, Dispatch, Memory, Order, Run, run, run_from};
 pub use stage::{Export, Param, Start};
 

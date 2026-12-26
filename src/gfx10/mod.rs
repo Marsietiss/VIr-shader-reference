@@ -74,6 +74,10 @@ pub struct CodeFeatures {
     pub bvh: bool,
     pub perm_or_indexed_vgpr: bool,
     pub backward_branch: bool,
+    /// An instruction of the data share: group memory, swizzles and permutes.
+    pub data_share: bool,
+    /// A `v_interp_*`.
+    pub interpolation: bool,
 }
 
 impl CodeFeatures {
@@ -81,10 +85,12 @@ impl CodeFeatures {
         bvh: true,
         perm_or_indexed_vgpr: true,
         backward_branch: true,
+        data_share: true,
+        interpolation: true,
     };
 
     fn is_all(self) -> bool {
-        self.bvh && self.perm_or_indexed_vgpr && self.backward_branch
+        self.bvh && self.perm_or_indexed_vgpr && self.backward_branch && self.data_share && self.interpolation
     }
 }
 
@@ -97,6 +103,12 @@ pub fn scan_features(code: &[u8]) -> CodeFeatures {
         let name = inst.name();
         if inst.encoding == Encoding::Mimg && name.is_some_and(|n| n.starts_with("image_bvh")) {
             features.bvh = true;
+        }
+        if inst.encoding == Encoding::Ds {
+            features.data_share = true;
+        }
+        if inst.encoding == Encoding::Vintrp || name.is_some_and(|n| n.starts_with("v_interp_")) {
+            features.interpolation = true;
         }
         if name.is_some_and(|n| n == "v_perm_b32" || n.starts_with("v_movrel")) {
             features.perm_or_indexed_vgpr = true;
@@ -126,9 +138,8 @@ fn walk_code(
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }
     let words = code.len() / 4;
-    // The index grows as control flow reaches new offsets, so a blob with an unused tail
-    // allocates only what the walk reaches.
-    let mut slot: Vec<u32> = Vec::with_capacity(words.min(8192));
+    // The index grows as control flow reaches new offsets, so an unused tail costs nothing.
+    let mut slot = Vec::with_capacity(words.min(8192));
     let mut list: Vec<Instruction> = Vec::with_capacity((words / 2).min(4096));
     let mut pending = vec![0usize];
     while let Some(mut offset) = pending.pop() {

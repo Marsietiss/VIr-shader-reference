@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use super::formats::{Format, Kind};
+use super::formats::Format;
 use super::image::{UNMADE, Wanted, ask};
 use super::num;
 use super::stage::{self, Export, Param, Start};
@@ -101,6 +101,14 @@ pub struct Run {
     pub exports: Vec<Export>,
     /// Each `s_sendmsg`: the message and M0.
     pub messages: Vec<(u16, u32)>,
+    /// By instruction (byte offset), the times it ran with a lane in EXEC and the
+    /// lanes in EXEC summed over them.
+    pub ran: std::collections::BTreeMap<usize, (u64, u64)>,
+    /// By conditional branch (byte offset), the times it was taken and not, over all
+    /// waves (a wave decides once for its lanes).
+    pub branched: std::collections::BTreeMap<usize, (u64, u64)>,
+    /// The waves of the group.
+    pub waves: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,15 +232,8 @@ pub fn run(code: &[u8], d: &Dispatch, mem: &mut Memory) -> R<Run> {
 
 /// [`run`] of a program of the graphics stages, with what `start` gives its lanes.
 pub fn run_from(code: &[u8], d: &Dispatch, start: &Start, mem: &mut Memory) -> R<Run> {
-    let list: Vec<(Instruction, Fields)> = gfx10::decode(code)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|i| {
-            let f = i.fields(d.wave64);
-            (i, f)
-        })
-        .collect();
-    let index: HashMap<usize, usize> = list.iter().enumerate().map(|(k, (i, _))| (i.offset, k)).collect();
+    let decoded = decoded(code, d.wave64)?;
+    let Decoded { list, index, .. } = &*decoded;
     let lanes = if d.wave64 { 64 } else { 32 };
     let total = d.threads.iter().product::<u32>() as usize;
     if total == 0 || d.sgprs.len() > 104 || d.vgprs == 0 {
@@ -310,14 +311,22 @@ pub fn run_from(code: &[u8], d: &Dispatch, start: &Start, mem: &mut Memory) -> R
             }
             if wave.exec() != 0 {
                 out.reached.insert(inst.offset);
+                let ran = out.ran.entry(inst.offset).or_default();
+                *ran = (ran.0 + 1, ran.1 + u64::from(wave.exec().count_ones()));
             }
             m.wave = w;
             watch(w, inst.offset, &waves[w]);
             let wave = &mut waves[w];
             step(&mut m, wave, inst, fields)
                 .map_err(|e| format!("{:#x} {}: {e}", inst.offset, inst.name().unwrap_or("?")))?;
+            if matches!(fields, Fields::Sopp { .. }) && inst.name().is_some_and(|n| n.starts_with("s_cbranch_")) {
+                let taken = wave.pc != inst.offset + 4 * inst.words.len();
+                let b = out.branched.entry(inst.offset).or_default();
+                *b = (b.0 + u64::from(taken), b.1 + u64::from(!taken));
+            }
         }
     }
+    out.waves = n;
     out.lds = m.lds;
     out.open = m.open;
     out.exports = m.exports;
@@ -325,17 +334,47 @@ pub fn run_from(code: &[u8], d: &Dispatch, start: &Start, mem: &mut Memory) -> R
     Ok(out)
 }
 
-/// `LARP_REFERENCE_WATCH` ("2cb4:v30,s32;1480:v7", places and registers) with `LARP_REFERENCE_RAYS`: what the
+/// A program's instructions and where each begins.
+struct Decoded {
+    code: Vec<u8>,
+    wave64: bool,
+    list: Vec<(Instruction, Fields)>,
+    index: HashMap<usize, usize>,
+}
+
+/// `code` decoded; the last one of each thread is kept (a test runs one program group after group).
+fn decoded(code: &[u8], wave64: bool) -> R<std::rc::Rc<Decoded>> {
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<std::rc::Rc<Decoded>>> = const { std::cell::RefCell::new(None) };
+    }
+    if let Some(last) = LAST.with_borrow(|l| l.as_ref().filter(|l| l.wave64 == wave64 && l.code == code).cloned()) {
+        return Ok(last);
+    }
+    let list: Vec<(Instruction, Fields)> = gfx10::decode(code)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|i| {
+            let f = i.fields(wave64);
+            (i, f)
+        })
+        .collect();
+    let index = list.iter().enumerate().map(|(k, (i, _))| (i.offset, k)).collect();
+    let made = std::rc::Rc::new(Decoded { code: code.to_vec(), wave64, list, index });
+    LAST.set(Some(made.clone()));
+    Ok(made)
+}
+
+/// `MODEL_WATCH` ("2cb4:v30,s32;1480:v7", places and registers) with `MODEL_RAYS`: what the
 /// registers hold before the instruction there runs, for each lane in EXEC.
 fn watch(at: usize, offset: usize, w: &Wave) {
     type Places = std::collections::BTreeMap<usize, Vec<(bool, usize)>>;
     static PLACES: std::sync::OnceLock<Places> = std::sync::OnceLock::new();
     let places = PLACES.get_or_init(|| {
-        let Ok(text) = std::env::var("LARP_REFERENCE_WATCH") else { return Places::new() };
-        let one = |r: &str| (r.starts_with('v'), r[1..].parse().expect("LARP_REFERENCE_WATCH: a register"));
+        let Ok(text) = std::env::var("MODEL_WATCH") else { return Places::new() };
+        let one = |r: &str| (r.starts_with('v'), r[1..].parse().expect("MODEL_WATCH: a register"));
         let place = |p: &str| {
-            let (at, regs) = p.split_once(':').expect("LARP_REFERENCE_WATCH: a place and its registers");
-            (usize::from_str_radix(at, 16).expect("LARP_REFERENCE_WATCH: a place"), regs.split(',').map(one).collect())
+            let (at, regs) = p.split_once(':').expect("MODEL_WATCH: a place and its registers");
+            (usize::from_str_radix(at, 16).expect("MODEL_WATCH: a place"), regs.split(',').map(one).collect())
         };
         text.split(';').map(place).collect()
     });
@@ -544,7 +583,7 @@ impl Place {
     /// The address of `size` bytes, `on` bytes past `lane`'s place; `None` out of bounds. The bounds
     /// count the bytes asked for, so a byte has the last place of a view that a dword has not, and an
     /// access of several dwords is judged by each (a formatted element and an atomic as one). What the guide
-    /// leaves out is the chip's answer (research/IGPU-ORACLE-1.md): a structured view's offset must leave
+    /// leaves out is the chip's answer: a structured view's offset must leave
     /// room for all of them in the stride; the scalar offset counts in a raw view's bound only, the index in a
     /// structured one's only.
     fn of(&self, w: &Wave, v: &View, lane: usize, on: u64, size: u64) -> R<Option<u64>> {
@@ -558,6 +597,9 @@ impl Place {
         let sgpr = w.scalar(&self.soffset, false)?;
         let inner = u64::from(offset) + u64::from(self.offset);
         let from = inner + on;
+        if self.idxen && on == 0 {
+            super::past::note(v.base, v.stride.into(), v.records.into(), index, inner);
+        }
         let (index, records, stride) = (u64::from(index), u64::from(v.records), u64::from(v.stride));
         let out = match v.bounds {
             0 => index >= records || from + size > stride,
@@ -804,7 +846,7 @@ fn formatted(m: &mut Machine, w: &mut Wave, name: &str, data: Option<Operand>, a
 }
 
 /// An atomic of one or two dwords on memory: what was there.
-fn atomic_at(mem: &mut Memory, a: u64, op: &str, wide: bool, x: u64, compare: u64) -> R<u64> {
+pub(super) fn atomic_at(mem: &mut Memory, a: u64, op: &str, wide: bool, x: u64, compare: u64) -> R<u64> {
     let old = u64::from(mem.read(a, 4)?) | if wide { u64::from(mem.read(a + 4, 4)?) << 32 } else { 0 };
     let new = if wide { atomic_wide(op, old, x, compare)? } else { atomic(op, old as u32, x as u32, compare as u32)?.into() };
     mem.write(a, 4, new as u32)?;
