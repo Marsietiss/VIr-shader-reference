@@ -59,8 +59,8 @@ def tsharp(w, h, fmt, depth=1, kind="2D", mode=0, base_level=0, last_level=0, le
             depth - 1 | base_layer << 16, (levels - 1) << 4, 0, 0]
 
 
-def ssharp(clamp=2, linear=True, mip=0, bias=0, lo=0, hi=0xfff, compare=0, mag=None, ratio=0, mode=0, border=0):
-    f = 1 if linear else 0
+def ssharp(clamp=2, linear=True, mip=0, bias=0, lo=0, hi=0xfff, compare=0, mag=None, ratio=0, mode=0, border=0, both=None):
+    f = both if both is not None else 1 if linear else 0
     m = f if mag is None else mag
     return [clamp | clamp << 3 | clamp << 6 | ratio << 9 | compare << 12 | mode << 29, lo | hi << 12, (bias & 0x3fff) | m << 20 | f << 22 | mip << 26, border << 30]
 

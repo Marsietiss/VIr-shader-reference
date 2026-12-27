@@ -135,3 +135,44 @@ impl Layout {
         block[2] * self.layer + l.offset + (block[1] * wide + block[0] << self.log2) + inside
     }
 }
+
+/// Where each level begins, by the address library's own arithmetic on two images of 32 bits a texel.
+#[test]
+fn levels_begin_where_the_library_puts_them() {
+    let begins = |l: &Layout, n: u32| (0..n).map(|i| l.place(i, [0; 3])).collect::<Vec<_>>();
+    // 256 x 256, 64 KB: two levels of whole blocks, the other seven in one
+    let big = Layout::new(9, 4, [256, 256, 1], 9, false).unwrap();
+    assert_eq!(begins(&big, 9), [0x20000, 0x10000, 0x8000, 0x4000, 0x2000, 0x1000, 0x800, 0x600, 0x500]);
+    // 100 x 60, 4 KB
+    let odd = Layout::new(5, 4, [100, 60, 1], 7, false).unwrap();
+    assert_eq!(begins(&odd, 7), [0x4000, 0x2000, 0x1000, 0x800, 0x600, 0x500, 0x400]);
+    // one level alone is never put where the shared ones are; rows go smallest first too, on 256 bytes each
+    assert_eq!(Layout::new(5, 4, [12, 7, 1], 1, false).unwrap().place(0, [0; 3]), 0);
+    let rows = Layout::new(0, 4, [100, 60, 1], 7, false).unwrap();
+    assert_eq!(begins(&rows, 7)[4..], [3 * 256, 256, 0]);
+    assert_ne!(begins(&rows, 7)[0], 0, "planted: the largest level first must differ");
+}
+
+/// Every element of a block has a place of its own, and the place's bits are the coordinates' in AMD's order.
+#[test]
+fn a_block_holds_each_of_its_elements_once() {
+    for (mode, solid) in [(1, false), (5, false), (9, false), (2, false), (6, false), (10, false), (5, true), (9, true)] {
+        for element in [1, 2, 4, 8, 16] {
+            let l = Layout::new(mode, element, [1; 3], 1, solid).unwrap();
+            let mut seen = vec![false; (1 << l.log2) / element as usize];
+            for z in 0..l.block[2] {
+                for y in 0..l.block[1] {
+                    for x in 0..l.block[0] {
+                        let at = l.place(0, [x, y, z]) as usize;
+                        assert!(at % element as usize == 0 && !std::mem::replace(&mut seen[at / element as usize], true), "tiling {mode}, {element} bytes");
+                    }
+                }
+            }
+            assert!(seen.into_iter().all(|s| s));
+        }
+    }
+    // the two orders part at 8-bit texels in the fourth address bit
+    let of = |mode| Layout::new(mode, 1, [16, 16, 1], 1, false).unwrap().place(0, [0, 2, 0]);
+    assert_eq!((of(5), of(6)), (0x20, 0x08));
+    assert!([3, 4, 7, 8, 11, 17, 18, 21, 24, 27, 31].iter().all(|&m| Layout::new(m, 4, [8, 8, 1], 1, false).is_err()), "the pipes' tilings are not known");
+}

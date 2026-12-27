@@ -38,6 +38,7 @@ the whole case count as "differs", and the inputs are chosen to be nasty.
 | `cases/atomics`: image atomics within one wave | 40 | 0 | 0 | 40 |
 | `cases/nan`: NaN and denormal point samples of small floats | 14 | 0 | 0 | 14 |
 | `cases/lod`: `image_get_lod`, the level a sample asks for | 103 | 0 | 0 | 103 |
+| `cases/view`: mip levels, tilings, array views, sRGB, shared exponents, BC1 to BC7 and their filters | 188 | 3 | 0 | 191 |
 | `ops` (release download): every vector operation, with modifiers | 1056 | 0 | 0 | 1056 |
 | `memory` (release download): buffers, atomics, group memory | 1489 | 0 | 0 | 1489 |
 | `rays` (release download): ray-box and ray-triangle tests, 32 and 64 bit | 130 | 0 | 0 | 130 |
@@ -46,13 +47,18 @@ the whole case count as "differs", and the inputs are chosen to be nasty.
 | `images-more` (release download): every sample and gather form, stores, sizes, odd coordinates | 826 | 0 | 0 | 826 |
 
 The release download is `more-cases-0.2.0.tar.gz` (release v0.2.0); unpack it next to `cases`.
-As a control, 16 cases with a planted wrong value are all reported as different.
+As a control, 16 cases with a planted wrong value are all reported as different, and so are 16 planted wrong rules of
+the image part by `cases/view`.
 
-Still open, being worked on:
+Still open:
 
-- **Images with several mip levels, tiled or compressed**: the model refuses them by name.
+- **Filters of sRGB formats, the alpha channel** (the 3 cases above): 4 lanes in 100 of a single texel under a weight are off in the last
+  places, by 2^-30 at the most. Runs that use one say so (`open`).
+- **Refused by name**: tilings that depend on a chip's memory pipes (the `_X` and `_T` ones), anisotropic
+  filters where slopes choose the level, colour compression, several samples a texel, stores to sRGB formats.
 
-What the chip does and the model now does too: the sample place snapped to 1/256 of a texel (ties
+What the chip does and the model now does too: which level a sample reads and what lies between two, where a texel lies
+in rows and in the 256 B, 4 KB and 64 KB tilings, the rounding of every block-compressed format, the sample place snapped to 1/256 of a texel (ties
 to even), every filter of 1-D to 3-D and cube images (by the chip's passes), compare samples,
 gathers, stores, image atomics within a wave, NaN and denormal point samples, ray-box and
 ray-triangle tests, scalar operations and mode registers, interpolation, and `v_rcp`, `v_rsq`,
@@ -74,7 +80,7 @@ evidence for them, not proof.
 New cases are the most useful thing you can send, above all from other RDNA 2 cards. The scripts in
 `chip/` make them: they run machine code on the chip through the HIP and comgr libraries of AMD's
 Windows driver (Python with numpy; `igpu.py` is the runner, `alu3.py`, `alu4.py`, `mem2.py`,
-`bufprobe.py`, `teximg.py` and `cmpprobe.py` write cases). They are work scripts, as they were used,
+`bufprobe.py`, `teximg.py`, `cmpprobe.py` and `viewcases.py` write cases). They are work scripts, as they were used,
 and `igpu.py` is set to gfx1036. The case format is described at the top of `src/cases.rs`.
 
 Some comments mention a "console" or a "title": the model was first written to check translations

@@ -302,3 +302,26 @@ const THREE: [(u32, u8, u8); 64] = [
     (0xaa141414, 5, 15), (0x96960000, 10, 15), (0xaaaa1414, 5, 15), (0xa05050a0, 10, 15), (0xa0a5a5a0, 8, 15), (0x96000000, 13, 15),
     (0x40804080, 15, 3), (0xa9a8a9a8, 12, 15), (0xaaaaaa44, 3, 15), (0x2a4a5254, 3, 8),
 ];
+
+/// Blocks the chip was asked about (chip/viewcases.py blocks), each beside the usual rounding that would miss.
+#[test]
+fn blocks_read_as_the_chip_reads_them() {
+    let f = |x: Option<u32>| f32::from_bits(x.unwrap());
+    // BC1, ends 0xf800 (255, 0, 0) and 0x001f (0, 0, 255), index 2: two thirds and one third in 64ths
+    let red = [0x00, 0xf8, 0x1f, 0x00, 0b10, 0, 0, 0];
+    let c = Block::One.read(&red, 0, false);
+    assert_eq!([c[0], c[1], c[2], c[3]].map(|x| (f(x) * 255.0).round() as u32), [171, 0, 84, 255]);
+    assert_ne!((255 * 2 + 1) / 3, 171, "planted: thirds must differ");
+    // the first end below the second: index 3 is nothing at all
+    assert_eq!(Block::One.read(&[0x1f, 0, 0, 0xf8, 0b11, 0, 0, 0], 0, false), [Some(0); 4]);
+    // BC4, ends 75 and 221, index 5: 51/64 of the way, kept in 64ths of a 255th (the chip: 0x3f401818)
+    let four = [75, 221, 0b101, 0, 0, 0, 0, 0];
+    let x = f(Block::Four { signed: false }.read(&four, 0, false)[0]);
+    assert!((f64::from(x) * 255.0 * 64.0 - 12246.0).abs() < 0.01);
+    assert_ne!((75.0 + 4.0 * 221.0) / 5.0, 12246.0 / 64.0, "planted: fifths must differ");
+    // signed: -128 reads as -127, which is -1
+    assert_eq!(f(Block::Four { signed: true }.read(&[0x80, 0x7f, 0, 0, 0, 0, 0, 0], 0, false)[0]), -1.0);
+    // BC7 of no mode, BC6H of a mode that is none: zeros
+    assert_eq!(Block::Seven.read(&[0; 16], 3, false), [Some(0); 4]);
+    assert_eq!(Block::Six { signed: false }.read(&[0x13; 16], 3, false)[..3], [Some(0); 3]);
+}

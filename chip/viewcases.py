@@ -82,7 +82,11 @@ def levels():
             for mip in (1, 2):
                 c = coords(kind); lod = rng.uniform(-1, 6.5, (256, 1)); lod[::7] = 0
                 sampled(f"levels-{kind.lower()}-f{f}-mip{mip}", f, kind, "image_sample_l", c.shape[1] + 1, np.column_stack([c, lod]), wide=wide, mip=mip)
-    c = coords("2D"); at = np.column_stack([c, rng.uniform(-3, 8, 256)]); near = np.column_stack([c, (rng.integers(-300, 700, 256) + 0.5) / 256])
+    c = coords("2D"); at = np.column_stack([c, rng.uniform(-3, 8, 256)])
+    for filt in (2, 3):
+        for call, regs in (("image_sample_l", 3), ("image_sample_lz", 2), ("image_gather4_l", 3)):
+            sampled(f"levels-long-{call[6:]}-{filt}", 56, "2D", call, regs, at[:, :regs], mag=filt, both=filt, ratio=4, mip=2)
+    near = np.column_stack([c, (rng.integers(-300, 700, 256) + 0.5) / 256])
     for mip in (0, 1, 2):
         for mag in (0, 1):
             for low in (0, 1):
@@ -154,7 +158,18 @@ def blocks():
             run(f"block-{f}-mode{m}", op("image_load", 2, more="unorm"), Fill(1 << 17, m, 0xffffffe0 if m > 1 else 0xfffffffc, m), tsharp(256, 256, f), ssharp(), c, case=True, groups=1)
 
 
-BATCHES = {"place": place, "levels": levels, "steps": steps, "formats": formats, "blocks": blocks}
+def corners():
+    """Cube filters where three faces meet, on one level and between two, and 3-D ones between two: in which order
+    the chip adds its passes up shows in the last places of floats."""
+    n = 1024
+    for f in (22, 13, 56):
+        c = 1.0 + rng.integers(0, 2, (n, 2)) + rng.uniform(-1 / 80, 1 / 80, (n, 2)); at = np.column_stack([np.clip(c, 1, 2), rng.integers(0, 6, n), rng.uniform(0.02, 2.0, n)])
+        sampled(f"corners-f{f}", f, "CUBE", "image_sample_l", 4, at, wide=(32, 32), mip=2)
+        sampled(f"corners-one-f{f}", f, "CUBE", "image_sample_l", 4, at, wide=(32, 32), mip=1)
+        sampled(f"corners-3d-f{f}", f, "3D", "image_sample_l", 4, np.column_stack([rng.uniform(-0.1, 1.1, (4 * n, 3)), rng.uniform(0, 4, 4 * n)]), wide=(37, 21), mip=2)
+
+
+BATCHES = {"place": place, "levels": levels, "steps": steps, "formats": formats, "blocks": blocks, "corners": corners}
 
 if __name__ == "__main__":
     V.start()
