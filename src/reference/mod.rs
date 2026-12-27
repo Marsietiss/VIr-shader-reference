@@ -14,7 +14,7 @@
 //! attributes are given, their exports and messages kept ([`stage`]).
 //!
 //! What it does not know it refuses by name ([`run`] gives an error): among images ([`image`]) the tilings
-//! that hang on a chip's memory pipes, and anisotropic filters.
+//! that hang on a chip's memory pipes, anisotropic filters where slopes choose the level, and compare samples of cubes.
 
 pub mod bvh;
 mod block;

@@ -8,7 +8,7 @@
 //! reads its texels there (chip/viewcases.py). That library carries this notice:
 //!
 //! Copyright (C) 2007-2026 Advanced Micro Devices, Inc. All rights reserved.
-//! SPDX-License-Identifier: MIT
+//! SPDX-License-Identifier: MIT (the text: `LICENSE-AMD`)
 
 use super::run::R;
 

@@ -55,11 +55,12 @@ Still open:
 - **Filters of sRGB formats, the alpha channel** (the 3 cases above): 4 lanes in 100 of a single texel under a weight are off in the last
   places, by 2^-30 at the most. Runs that use one say so (`open`).
 - **Refused by name**: tilings that depend on a chip's memory pipes (the `_X` and `_T` ones), anisotropic
-  filters where slopes choose the level, colour compression, several samples a texel, stores to sRGB formats.
+  filters where slopes choose the level, compare samples of cube images, minimum and maximum filters, border colours
+  from a table, colour compression, several samples a texel, partial residency, stores to sRGB and shared-exponent formats.
 
 What the chip does and the model now does too: which level a sample reads and what lies between two, where a texel lies
 in rows and in the 256 B, 4 KB and 64 KB tilings, the rounding of every block-compressed format, the sample place snapped to 1/256 of a texel (ties
-to even), every filter of 1-D to 3-D and cube images (by the chip's passes), compare samples,
+to even), linear filters of 1-D to 3-D and cube images (by the chip's passes), compare samples (not of cubes),
 gathers, stores, image atomics within a wave, NaN and denormal point samples, ray-box and
 ray-triangle tests, scalar operations and mode registers, interpolation, and `v_rcp`, `v_rsq`,
 `v_sqrt`, `v_exp`, `v_log`, `v_sin`, `v_cos` in 16, 32 and 64 bits plus `v_trig_preop_f64`, bit
@@ -90,6 +91,7 @@ of console shaders. No game code or data is in this repository.
 
 - Everything except `src/gfx10`: **MIT** (`LICENSE`). Use it for anything, as long as you keep the
   notice that credits the VIr project.
+- The rules of `src/reference/layout.rs` follow AMD's address library in Mesa, MIT too, with AMD's notice (`LICENSE-AMD`).
 - `src/gfx10`, the instruction decoder: **GPL-3.0-or-later** (`src/gfx10/LICENSE`), from
   [larp](https://github.com/larpcity/larp) and its contributors, with small changes.
 
