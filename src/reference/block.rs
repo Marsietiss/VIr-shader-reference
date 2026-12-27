@@ -3,6 +3,10 @@
 //! What the formats' documents leave to the maker (Direct3D 11.3 functional specification, 19.5) is the
 //! rounding between two ends: this chip has weights in 64ths everywhere, 21 and 43 for a third, a half going
 //! up. BC4 and BC5 keep the 64ths, so they have 14 bits; BC3's alpha is rounded to 8.
+//!
+//! The tables of the formats (the shapes of two and three parts, their short texels, BC6H's bit layouts) were taken from
+//! bcdec by Sergii "iOrange" Kudlai (https://github.com/iOrange/bcdec), which is in the public domain by its second license
+//! (the Unlicense), and written in the form below by a script. The arithmetic is the chip's.
 
 use super::formats::srgb;
 use super::image::unorm_filter;

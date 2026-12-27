@@ -92,6 +92,7 @@ of console shaders. No game code or data is in this repository.
 - Everything except `src/gfx10`: **MIT** (`LICENSE`). Use it for anything, as long as you keep the
   notice that credits the VIr project.
 - The rules of `src/reference/layout.rs` follow AMD's address library in Mesa, MIT too, with AMD's notice (`LICENSE-AMD`).
+- The tables of BC6H and BC7 in `src/reference/block.rs` come from bcdec by Sergii "iOrange" Kudlai, public domain (Unlicense).
 - `src/gfx10`, the instruction decoder: **GPL-3.0-or-later** (`src/gfx10/LICENSE`), from
   [larp](https://github.com/larpcity/larp) and its contributors, with small changes.
 
