@@ -310,7 +310,8 @@ fn what_an_image_of_another_kind_is_gets_refused() {
     };
     let good = descriptor(0x1_0000, RGBA32F, [4, 4, 1], D2);
     assert!(load(good).is_ok());
-    for (word, bits) in [(3, 9 << 20), (3, 1 << 16), (6, 1 << 21), (3, 4 << 28)] {
+    // a tiling by the pipes (64 KB, X), a level the image has not, colour compression, a type that is none
+    for (word, bits) in [(3, 27 << 20), (3, 1 << 16), (6, 1 << 21), (3, 4 << 28)] {
         let mut d = good;
         d[word] |= bits;
         assert!(load(d).is_err(), "word {word} with {bits:#x}");

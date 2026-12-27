@@ -3,7 +3,8 @@
 //!
 //! `name`, `wave64 0|1`, `vgprs n`, `threads x y z`, `ids n` (thread id components in v0..), `float_mode n`,
 //! `code <hex>`, `group <sgpr hex words>` (one line a group, run in order on the same memory),
-//! `mem <addr hex> <hex bytes>`, `out <addr hex> <hex bytes that are right>`, `param <12 hex words>` (an
+//! `mem <addr hex> <hex bytes>`, `fill <addr hex> <bytes> <seed> [<and hex> <or hex>]` (memory of
+//! made-up dwords, [`fill`]), `out <addr hex> <hex bytes that are right>`, `param <12 hex words>` (an
 //! attribute a line: P0, P10 and P20, four channels each), `lds_bytes n` (group memory, 0 at the start),
 //! `lane_bytes n` (bytes of an output that belong to one lane, for the report).
 
@@ -29,6 +30,16 @@ pub struct Case {
     pub params: Vec<Param>,
 }
 
+/// Made-up memory: dword `i` is `i + seed` mixed, under two masks (chip/viewprobe.py `Fill`).
+pub fn fill(bytes: usize, seed: u32, and: u32, or: u32) -> Vec<u8> {
+    let mix = |i: u32| {
+        let h = i.wrapping_add(seed).wrapping_mul(0x9e37_79b1);
+        let h = (h ^ h >> 15).wrapping_mul(0x85eb_ca6b);
+        (h ^ h >> 13) & and | or
+    };
+    (0..(bytes as u32).div_ceil(4)).flat_map(|i| mix(i).to_le_bytes()).take(bytes).collect()
+}
+
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len() / 2).map(|k| u8::from_str_radix(&s[2 * k..2 * k + 2], 16).expect("hex byte")).collect()
 }
@@ -51,6 +62,10 @@ pub fn parse(text: &str) -> Case {
             "code" => c.code = hex(rest[0]),
             "group" => c.groups.push(rest.iter().map(|x| u32::from_str_radix(x, 16).expect("sgpr")).collect()),
             "mem" => c.mem.push((addr(0), hex(rest.get(1).copied().unwrap_or_default()))),
+            "fill" => {
+                let mask = |k: usize, none: u32| rest.get(k).map_or(none, |x| u32::from_str_radix(x, 16).expect("a mask"));
+                c.mem.push((addr(0), fill(num(1) as usize, num(2) as u32, mask(3, u32::MAX), mask(4, 0))));
+            }
             "out" => c.out.push((addr(0), hex(rest[1]))),
             "lane_bytes" => c.lane_bytes = num(0) as usize,
             "lds_bytes" => c.lds_bytes = num(0) as u32,
@@ -140,6 +155,12 @@ pub fn files(at: &Path, only: &str) -> std::io::Result<Vec<std::path::PathBuf>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn made_up_memory_is_what_the_probe_made() {
+        // (viewprobe.fill(12, 7))
+        assert_eq!(fill(10, 7, u32::MAX, 0), [0xcf, 0xe4, 0x7c, 0x75, 0x4b, 0x5d, 0xff, 0x90, 0x35, 0xba]);
+    }
 
     /// Must-fail control of the comparison itself: a planted wrong chip byte is found.
     #[test]

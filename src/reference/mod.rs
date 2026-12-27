@@ -13,12 +13,14 @@
 //! Programs of the graphics stages run too ([`run_from`]): their starting registers and
 //! attributes are given, their exports and messages kept ([`stage`]).
 //!
-//! What it does not know it refuses by name ([`run`] gives an error): tiled, mipped and
-//! compressed images ([`image`]), swizzled buffers.
+//! What it does not know it refuses by name ([`run`] gives an error): among images ([`image`]) the tilings
+//! that hang on a chip's memory pipes, and anisotropic filters.
 
 pub mod bvh;
+mod block;
 mod formats;
 mod image;
+mod layout;
 pub mod past;
 mod level;
 pub mod num;

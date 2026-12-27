@@ -3,6 +3,7 @@
 //! The formats' numbers are the guide's table 47. A packed format's name lists its fields from
 //! the top of the dword down (`2_10_10_10`: W on top, X in the low ten bits).
 
+use super::block::Block;
 use super::num::{F16, F32, Fmt, int, round, value};
 use super::run::R;
 
@@ -24,6 +25,19 @@ use Kind::{Float, Sint, Snorm, Sscaled, Uint, Unorm, Uscaled};
 pub struct Format {
     pub bits: [u32; 4],
     pub kind: Kind,
+    pub packed: Packed,
+}
+
+/// What is more to a format than its fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Packed {
+    Plain,
+    /// The first three components are sRGB.
+    Curve,
+    /// Three fractions of nine bits with one exponent.
+    Shared,
+    /// 4 x 4 texels in a block, and whether red, green and blue are sRGB.
+    Block(Block, bool),
 }
 
 impl Format {
@@ -47,10 +61,45 @@ impl Format {
             75..=77 => ([32; 4], WHOLE[n as usize - 75]),
             _ => return Err(format!("buffer format {n}")),
         };
-        Ok(Format { bits, kind })
+        Ok(Format { bits, kind, packed: Packed::Plain })
+    }
+    /// The format of an image: a buffer's, or one only images have (numbers 128 to 182: `GFX10_FORMAT` of
+    /// Mesa's `gfx10-rsrc.json`).
+    pub fn image(n: u32) -> R<Format> {
+        use Packed::{Curve, Plain, Shared};
+        let block = |b: Block, bits: [u32; 4], kind: Kind, curve: bool| (bits, kind, Packed::Block(b, curve));
+        let (bits, kind, packed) = match n {
+            128 => ([8, 0, 0, 0], Unorm, Curve),
+            129 => ([8, 8, 0, 0], Unorm, Curve),
+            130 => ([8; 4], Unorm, Curve),
+            132 => ([9, 9, 9, 0], Float, Shared),
+            133 => ([5, 6, 5, 0], Unorm, Plain),
+            134 => ([5, 5, 5, 1], Unorm, Plain),
+            135 => ([1, 5, 5, 5], Unorm, Plain),
+            136 => ([4; 4], Unorm, Plain),
+            169 | 170 => block(Block::One, [8; 4], Unorm, n == 170),
+            171 | 172 => block(Block::Two, [8; 4], Unorm, n == 172),
+            173 | 174 => block(Block::Three, [8; 4], Unorm, n == 174),
+            175 | 176 => block(Block::Four { signed: n == 176 }, [14, 0, 0, 0], if n == 176 { Snorm } else { Unorm }, false),
+            177 | 178 => block(Block::Five { signed: n == 178 }, [14, 14, 0, 0], if n == 178 { Snorm } else { Unorm }, false),
+            179 | 180 => block(Block::Six { signed: n == 180 }, [16, 16, 16, 0], Float, false),
+            181 | 182 => block(Block::Seven, [8; 4], Unorm, n == 182),
+            78.. => return Err(format!("image format {n}")),
+            _ => return Format::of(n),
+        };
+        Ok(Format { bits, kind, packed })
+    }
+    /// The texels on a side of an element.
+    pub fn side(self) -> u32 {
+        if matches!(self.packed, Packed::Block(..)) { 4 } else { 1 }
     }
     /// The element's bytes.
     pub fn size(self) -> usize {
+        match self.packed {
+            Packed::Shared => return 4,
+            Packed::Block(b, _) => return b.bytes(),
+            _ => {}
+        }
         self.bits.iter().sum::<u32>() as usize / 8
     }
     fn whole(self) -> bool {
@@ -66,8 +115,21 @@ impl Format {
     pub fn stands_for(self, k: usize) -> usize {
         k % self.bits.iter().filter(|&&b| b != 0).count()
     }
+    /// [`Format::read`] of texel `k` (row by row) of a block.
+    pub fn read_at(self, bytes: &[u8], k: usize) -> [Option<u32>; 4] {
+        match self.packed {
+            Packed::Block(b, curve) => b.read(bytes, k, curve),
+            _ => self.read(bytes),
+        }
+    }
     /// The components of the element `bytes` as 32-bit results; `None` for one it has not.
     pub fn read(self, bytes: &[u8]) -> [Option<u32>; 4] {
+        if self.packed == Packed::Shared {
+            // (exact in an f32: the exponent counts from 2^-24, there is no leading 1)
+            let all = u32::from_le_bytes(std::array::from_fn(|k| bytes[k]));
+            let step = 2f32.powi((all >> 27) as i32 - 24);
+            return [0, 9, 18, 32].map(|s| (s < 32).then(|| ((all >> s & 511) as f32 * step).to_bits()));
+        }
         let mut all = [0; 16];
         all[..bytes.len()].copy_from_slice(bytes);
         let all = u128::from_le_bytes(all);
@@ -75,7 +137,7 @@ impl Format {
         self.bits.map(|n| {
             let field = (all >> at & ((1u128 << n) - 1)) as u32;
             at += n;
-            (n != 0).then(|| one(field, n, self.kind))
+            (n != 0).then(|| if self.packed == Packed::Curve && at <= 24 { srgb(field) } else { one(field, n, self.kind) })
         })
     }
     /// Which of a store's registers (0 to 3; `Err` of a constant select) each field takes, by the view's
@@ -135,6 +197,15 @@ impl Format {
         }
         all.to_le_bytes()[..self.size()].to_vec()
     }
+}
+
+/// An sRGB byte made linear: the curve's value to eight bits from its leading one (gfx1036, all 256; the
+/// same for a load, a sample and a block's colour).
+pub fn srgb(byte: u32) -> u32 {
+    let v = f64::from(byte) / 255.0;
+    let v = if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    let bits = (v as f32).to_bits();
+    bits + 0x8000 & !0xffff
 }
 
 /// The single `c` in the smaller float format `f`, cut toward zero; a NaN keeps the top bits of its

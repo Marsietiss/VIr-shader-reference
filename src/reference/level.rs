@@ -56,8 +56,28 @@ impl Pick {
         Some(level + self.bias - (levels.first << 8) as i32)
     }
 
+    /// A level the program names, to the nearest 256th, a half to the even one (gfx1036, viewcases.py levels).
+    pub fn near(&self, level: f32) -> i32 {
+        (f64::from(level) * 256.0).round_ties_even() as i32
+    }
+
+    /// The same as the level before any limit.
+    pub fn asked(&self, level: f32) -> Option<i32> {
+        Some(self.near(level) + self.bias)
+    }
+
     /// The level the sample reads, counted from the view's first; `None` where the view has none to read.
     pub fn limited(&self, raw: i32, levels: &Levels) -> Option<i32> {
+        self.read(self.held(raw), levels)
+    }
+
+    /// The level under the sampler's own limits; the least one wins over the most.
+    pub fn held(&self, raw: i32) -> i32 {
+        raw.min(self.max).max(self.min)
+    }
+
+    /// The level read of one so held, by what the view has.
+    pub fn read(&self, held: i32, levels: &Levels) -> Option<i32> {
         if levels.least > levels.last << 8 {
             return None;
         }
@@ -66,7 +86,7 @@ impl Pick {
         Some(match self.mip {
             0 => (least >> 8 << 8).min(last).max(0),
             m => {
-                let level = raw.min(self.max).max(self.min).max(least).min(last).max(0);
+                let level = held.max(least).min(last).max(0);
                 if m == 2 { level } else { level + 128 >> 8 << 8 }
             }
         })
